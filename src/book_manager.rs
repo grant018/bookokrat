@@ -68,6 +68,18 @@ impl BookManager {
         }
     }
 
+    /// A manager with no folder of its own, for loading books named by path.
+    pub fn without_library(settings: RuntimeSettings) -> Self {
+        Self {
+            books: Vec::new(),
+            scan_directory: String::new(),
+            settings,
+            library_mode: LibraryMode::Standard,
+            #[cfg(feature = "pdf")]
+            supports_graphics: false,
+        }
+    }
+
     fn is_calibre_library(dir: &str) -> bool {
         Path::new(dir).join("metadata.db").exists()
     }

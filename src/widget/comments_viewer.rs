@@ -2514,11 +2514,13 @@ mod tests {
         content.push(TextOrInline::Text(TextNode {
             content: text.to_string(),
             style: None,
+            script: None,
         }));
         Node {
             block: Block::Paragraph { content },
             source_range: 0..0,
             id: None,
+            look: Default::default(),
         }
     }
 

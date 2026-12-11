@@ -170,20 +170,32 @@ impl GlobalMarks {
     }
 
     pub fn set(&mut self, ch: char, loc: MarkLocation) {
-        self.marks.insert(ch, loc);
-        if let Err(e) = self.save() {
+        if let Err(e) = self.try_set(ch, loc) {
             log::error!("Failed to save global marks: {e}");
         }
     }
 
+    pub fn try_set(&mut self, ch: char, loc: MarkLocation) -> anyhow::Result<()> {
+        self.marks.insert(ch, loc);
+        self.save()
+    }
+
     pub fn remove(&mut self, ch: char) -> bool {
+        match self.try_remove(ch) {
+            Ok(removed) => removed,
+            Err(e) => {
+                log::error!("Failed to save global marks: {e}");
+                true
+            }
+        }
+    }
+
+    pub fn try_remove(&mut self, ch: char) -> anyhow::Result<bool> {
         if self.marks.remove(&ch).is_none() {
-            return false;
+            return Ok(false);
         }
-        if let Err(e) = self.save() {
-            log::error!("Failed to save global marks: {e}");
-        }
-        true
+        self.save()?;
+        Ok(true)
     }
 
     fn save(&self) -> anyhow::Result<()> {
@@ -196,7 +208,32 @@ impl GlobalMarks {
             }
         }
         let content = serde_json::to_string_pretty(self)?;
-        fs::write(path, content)?;
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let target = Path::new(path);
+        let tmp_name = format!(
+            ".{}.{}.{}.part",
+            target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("marks"),
+            std::process::id(),
+            seq
+        );
+        let tmp_path = target.with_file_name(tmp_name);
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = fs::File::create(&tmp_path)?;
+            f.write_all(content.as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+        fs::rename(&tmp_path, target)?;
         Ok(())
     }
 }

@@ -10,6 +10,23 @@ pub struct Node {
     pub block: Block,
     pub source_range: Range<usize>,
     pub id: Option<String>, // HTML id attribute for anchor resolution
+    pub look: BlockLook,
+}
+
+/// How the book's style sheet sets a block apart from the text around it.
+/// Only filled in by a converter given the book's styles
+/// (`HtmlToMarkdownConverter::styled_by`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct BlockLook {
+    /// Shown in a box of its own, as a pull quote or a callout is.
+    pub set_off: bool,
+    pub align: Option<BlockAlign>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BlockAlign {
+    Center,
+    End,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -56,10 +73,20 @@ pub enum Style {
     Strikethrough,
 }
 
+/// Text set above or below the line, as `<sup>` and `<sub>` are. Only kept by
+/// a converter made with `HtmlToMarkdownConverter::keeping_scripts`; otherwise
+/// such text is written out the way a terminal can show it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Script {
+    Super,
+    Sub,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TextNode {
     pub content: String,
     pub style: Option<Style>,
+    pub script: Option<Script>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -119,6 +146,7 @@ pub enum ListKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ListItem {
     pub content: Vec<Node>,
+    pub id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -192,6 +220,7 @@ impl Node {
             block,
             source_range,
             id,
+            look: BlockLook::default(),
         }
     }
 }
@@ -210,13 +239,21 @@ impl Document {
 
 impl TextNode {
     pub fn new(content: String, style: Option<Style>) -> Self {
-        Self { content, style }
+        Self {
+            content,
+            style,
+            script: None,
+        }
     }
 }
 
 impl ListItem {
     pub fn new(content: Vec<Node>) -> Self {
-        ListItem { content }
+        ListItem { content, id: None }
+    }
+
+    pub fn new_with_id(content: Vec<Node>, id: Option<String>) -> Self {
+        ListItem { content, id }
     }
 }
 

@@ -163,6 +163,9 @@ fn nav_specifics(keymap: &mut Keymap) {
     bind!(ctx, "N" => Action::PrevSearchMatch);
     bind!(ctx, "S" => Action::ToggleSortOrder);
     bind!(ctx, "b" => Action::SwitchNavMode);
+    // Only the desktop reader's library acts on these.
+    bind!(ctx, "a" => Action::AddToLibrary);
+    bind!(ctx, "dd" => Action::DeleteEntry);
 }
 
 fn content_specifics(keymap: &mut Keymap) {
@@ -621,6 +624,19 @@ mod tests {
         assert_eq!(
             lookup(&keymap, KeyContext::Navigation, "<S-Right>"),
             LookupResult::Found(Action::ExpandAll)
+        );
+    }
+
+    #[test]
+    fn nav_library_bindings() {
+        let keymap = default_keymap();
+        assert_eq!(
+            lookup(&keymap, KeyContext::Navigation, "a"),
+            LookupResult::Found(Action::AddToLibrary)
+        );
+        assert_eq!(
+            lookup(&keymap, KeyContext::Navigation, "dd"),
+            LookupResult::Found(Action::DeleteEntry)
         );
     }
 

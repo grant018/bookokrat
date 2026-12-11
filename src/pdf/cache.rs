@@ -52,9 +52,11 @@ impl CacheKey {
     }
 }
 
-/// LRU cache for rendered page data
+/// LRU cache for rendered page data, optionally bounded by pixel byte budget.
 pub struct PageCache {
     cache: LruCache<CacheKey, Arc<PageData>>,
+    max_bytes: Option<usize>,
+    total_bytes: usize,
 }
 
 impl PageCache {
@@ -65,6 +67,20 @@ impl PageCache {
             cache: LruCache::new(
                 NonZeroUsize::new(capacity).unwrap_or(NonZeroUsize::new(1).expect("1 is non-zero")),
             ),
+            max_bytes: None,
+            total_bytes: 0,
+        }
+    }
+
+    /// Create a new cache bounded by both entry count and total pixel byte size.
+    #[must_use]
+    pub fn with_byte_budget(capacity: usize, max_bytes: usize) -> Self {
+        Self {
+            cache: LruCache::new(
+                NonZeroUsize::new(capacity).unwrap_or(NonZeroUsize::new(1).expect("1 is non-zero")),
+            ),
+            max_bytes: Some(max_bytes),
+            total_bytes: 0,
         }
     }
 
@@ -82,14 +98,32 @@ impl PageCache {
 
     /// Insert a page into the cache, returning an Arc to the data
     pub fn insert(&mut self, key: CacheKey, data: PageData) -> Arc<PageData> {
+        let added = data.img_data.pixels.len();
         let arc = Arc::new(data);
-        self.cache.put(key, arc.clone());
+        if let Some((_, evicted)) = self.cache.push(key, arc.clone()) {
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(evicted.img_data.pixels.len());
+        }
+        self.total_bytes += added;
+        if let Some(budget) = self.max_bytes {
+            while self.total_bytes > budget && self.cache.len() > 1 {
+                if let Some((_, evicted)) = self.cache.pop_lru() {
+                    self.total_bytes = self
+                        .total_bytes
+                        .saturating_sub(evicted.img_data.pixels.len());
+                } else {
+                    break;
+                }
+            }
+        }
         arc
     }
 
     /// Clear all cached pages
     pub fn invalidate_all(&mut self) {
         self.cache.clear();
+        self.total_bytes = 0;
     }
 
     /// Invalidate all cached versions of a specific page
@@ -102,7 +136,11 @@ impl PageCache {
             .collect();
 
         for key in keys_to_remove {
-            self.cache.pop(&key);
+            if let Some(evicted) = self.cache.pop(&key) {
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(evicted.img_data.pixels.len());
+            }
         }
     }
 

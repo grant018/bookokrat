@@ -24,7 +24,8 @@ _shot := $(if $(SHOT),--screenshot $(SHOT),)
 _open := $(if $(OPEN),--open-report,)
 
 .PHONY: vhs vhs-kitty vhs-ghostty vhs-wezterm vhs-iterm vhs-update vhs-accept vhs-list help \
-	pre-release-check lint svg-tests nix-build
+	pre-release-check lint svg-tests nix-build \
+	desktop-check desktop-test desktop-lint desktop-build
 
 ## Pre-release gate: lint, SVG snapshot tests, all VHS tapes on kitty +
 ## wezterm, then the nix build. Fails on the first broken step.
@@ -39,6 +40,25 @@ pre-release-check: lint svg-tests
 lint:
 	cargo clippy --features pdf -- -D warnings
 	cargo clippy -- -D warnings
+
+## Typecheck the desktop Svelte/TypeScript frontend and Rust backend.
+desktop-check:
+	cd desktop && ./node_modules/.bin/svelte-check --tsconfig ./tsconfig.json
+	cargo check --manifest-path desktop/src-tauri/Cargo.toml
+
+## Run desktop Rust and TypeScript unit tests.
+desktop-test:
+	cargo test --manifest-path desktop/src-tauri/Cargo.toml
+	cd desktop && node --test tests/unit/*.test.ts
+
+## Clippy on the desktop Rust backend (both default and test-harness).
+desktop-lint:
+	cargo clippy --manifest-path desktop/src-tauri/Cargo.toml -- -D warnings
+	cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --features test-harness -- -D warnings
+
+## Build the desktop frontend bundle.
+desktop-build:
+	cd desktop && ./node_modules/.bin/vite build
 
 ## SVG snapshot tests; opens the HTML report in the browser.
 svg-tests:

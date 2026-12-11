@@ -67,6 +67,11 @@ pub struct LookupTarget {
     pub command: String,
     #[serde(default)]
     pub display: LookupDisplay,
+    /// Whether a `fire_and_forget` command opens a window of its own. The
+    /// desktop reader lists those that do apart from the rest; one that
+    /// only plays a sound sets this to false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opens_window: Option<bool>,
 }
 
 /// PDF render mode for terminals with Kitty graphics protocol
@@ -906,6 +911,10 @@ const LOOKUP_TARGETS_TEMPLATE: &str = r#"# =====================================
 #
 # Each target takes a command (with {} for the selected text) and an optional
 # display mode (popup or fire_and_forget, defaulting to popup).
+#
+# The desktop reader lists fire_and_forget targets under "Opens elsewhere".
+# Give one that opens no window (one that plays a sound, say)
+# opens_window: false to list it with the others.
 #
 # lookups:
 #   dictionary:
