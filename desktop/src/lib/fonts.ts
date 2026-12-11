@@ -84,13 +84,95 @@ export const FONTS: FontOption[] = [
   },
 ];
 
+/** Dynamic CSS loaders for non-default bundled fonts so initial startup only
+    loads Literata, Inter, and JetBrains Mono. */
+const FONT_LOADERS: Record<string, () => Promise<unknown>> = {
+  'Source Serif': () =>
+    Promise.all([
+      import('@fontsource-variable/source-serif-4/opsz.css'),
+      import('@fontsource-variable/source-serif-4/opsz-italic.css'),
+    ]),
+  Newsreader: () =>
+    Promise.all([
+      import('@fontsource-variable/newsreader/opsz.css'),
+      import('@fontsource-variable/newsreader/opsz-italic.css'),
+    ]),
+  Charis: () =>
+    Promise.all([
+      import('@fontsource/charis-sil/400.css'),
+      import('@fontsource/charis-sil/400-italic.css'),
+      import('@fontsource/charis-sil/700.css'),
+      import('@fontsource/charis-sil/700-italic.css'),
+    ]),
+  'EB Garamond': () =>
+    Promise.all([
+      import('@fontsource-variable/eb-garamond/wght.css'),
+      import('@fontsource-variable/eb-garamond/wght-italic.css'),
+    ]),
+  'Libre Caslon': () =>
+    Promise.all([
+      import('@fontsource/libre-caslon-text/400.css'),
+      import('@fontsource/libre-caslon-text/400-italic.css'),
+      import('@fontsource/libre-caslon-text/700.css'),
+    ]),
+  Merriweather: () =>
+    Promise.all([
+      import('@fontsource-variable/merriweather/opsz.css'),
+      import('@fontsource-variable/merriweather/opsz-italic.css'),
+    ]),
+  Vollkorn: () =>
+    Promise.all([
+      import('@fontsource-variable/vollkorn/wght.css'),
+      import('@fontsource-variable/vollkorn/wght-italic.css'),
+    ]),
+  Gelasio: () =>
+    Promise.all([
+      import('@fontsource-variable/gelasio/wght.css'),
+      import('@fontsource-variable/gelasio/wght-italic.css'),
+    ]),
+  Pagella: () => import('../fonts/tex-gyre-pagella/index.css'),
+  'Atkinson Hyperlegible': () =>
+    Promise.all([
+      import('@fontsource-variable/atkinson-hyperlegible-next/wght.css'),
+      import('@fontsource-variable/atkinson-hyperlegible-next/wght-italic.css'),
+    ]),
+  'Source Sans': () =>
+    Promise.all([
+      import('@fontsource-variable/source-sans-3/wght.css'),
+      import('@fontsource-variable/source-sans-3/wght-italic.css'),
+    ]),
+};
+
+const loadedFonts = new Set<string>(['Literata']);
+
+/** Ensures a bundled font's `@font-face` stylesheet has been imported. */
+export async function ensureFontLoaded(name: string): Promise<void> {
+  if (loadedFonts.has(name)) return;
+  const loader = FONT_LOADERS[name];
+  if (!loader) return;
+  loadedFonts.add(name);
+  try {
+    await loader();
+  } catch {
+    loadedFonts.delete(name);
+  }
+}
+
+/** Loads all bundled reading font stylesheets (used when opening the Appearance picker). */
+export function loadAllBundledFonts(): void {
+  for (const name of Object.keys(FONT_LOADERS)) {
+    void ensureFontLoaded(name);
+  }
+}
+
 /** CSS font stack for a saved font name: a bundled face, or one installed on this computer. */
 export function fontStack(name: string): string {
   const bundled = FONTS.find((f) => f.name === name);
   if (bundled) {
     return `${bundled.family}, ${bundled.kind === 'serif' ? 'Georgia, serif' : 'system-ui, sans-serif'}`;
   }
-  return `"${name.replaceAll('"', '')}", 'Literata Variable', Georgia, serif`;
+  const safe = name.replace(/["\\\r\n]/g, '');
+  return `"${safe}", 'Literata Variable', Georgia, serif`;
 }
 
 /** A face that arrives once a chapter is on the page (the italic, at the
@@ -99,10 +181,12 @@ export function fontStack(name: string): string {
     second. So the faces book text is set in are fetched as soon as the
     typeface is chosen, for Latin text with and without its rarer accents. */
 export function loadFaces(name: string) {
-  const family = fontStack(name).split(',')[0]!;
-  for (const face of ['', 'italic ', 'bold ', 'italic bold ']) {
-    document.fonts.load(`${face}1em ${family}`, 'a\u0101').catch(() => {});
-  }
+  void ensureFontLoaded(name).then(() => {
+    const family = fontStack(name).split(',')[0]!;
+    for (const face of ['', 'italic ', 'bold ', 'italic bold ']) {
+      document.fonts.load(`${face}1em ${family}`, 'a\u0101').catch(() => {});
+    }
+  });
 }
 
 /** Book text uses old-style figures, except in faces like Vollkorn whose

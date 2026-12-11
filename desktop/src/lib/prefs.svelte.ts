@@ -23,6 +23,7 @@ class Preferences {
     nav_width: NAV_WIDTH.initial,
     library_sort: 'name',
     pdf_spread: false,
+    pdf_spread_offset: false,
     pdf_zoom: 1,
     pdf_paged: false,
     zen_border: false,
@@ -32,6 +33,8 @@ class Preferences {
   previewFont = $state<string | null>(null);
 
   private terminalTheme: string | null = null;
+  private lastThemeKey = '';
+  private lastFont = '';
   private saveTimer: ReturnType<typeof setTimeout> | undefined;
   onerror: (message: string) => void = () => {};
 
@@ -61,11 +64,20 @@ class Preferences {
 
   /** Paints the current look. Reads reactive state, so run it inside an effect. */
   apply() {
-    applyTheme(this.theme);
+    const activeTheme = this.theme;
+    const themeKey = `${activeTheme.name}:${activeTheme.colors.join(',')}`;
+    if (themeKey !== this.lastThemeKey) {
+      this.lastThemeKey = themeKey;
+      applyTheme(activeTheme);
+    }
     const style = document.documentElement.style;
-    style.setProperty('--font-reading', fontStack(this.font));
-    loadFaces(this.font);
-    style.setProperty('--reading-figures', fontFigures(this.font));
+    const activeFont = this.font;
+    if (activeFont !== this.lastFont) {
+      this.lastFont = activeFont;
+      style.setProperty('--font-reading', fontStack(activeFont));
+      loadFaces(activeFont);
+      style.setProperty('--reading-figures', fontFigures(activeFont));
+    }
     style.setProperty('--reading-size', `${this.saved.font_size}px`);
     style.setProperty('--reading-leading', String(this.saved.line_spacing));
     style.setProperty('--measure', `${this.saved.measure}ch`);

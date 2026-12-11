@@ -65,8 +65,8 @@ const TERMINAL_NAMES: Record<string, string> = {
 };
 
 export function customTheme(name: string, colors: string[]): Theme | null {
-  if (colors.length !== 16 || !colors.every((c) => /^#[0-9a-f]{6}$/.test(c))) return null;
-  return theme(name, colors.map((c) => c.slice(1)).join(' '), true);
+  if (colors.length !== 16 || !colors.every((c) => /^#[0-9a-f]{6}$/i.test(c))) return null;
+  return theme(name, colors.map((c) => c.slice(1).toLowerCase()).join(' '), true);
 }
 
 export function findTheme(themes: Theme[], name: string | null | undefined): Theme | undefined {
@@ -135,17 +135,17 @@ const HIGHLIGHT_SLOTS = { red: 8, green: 11, blue: 13, yellow: 10, purple: 14 } 
 
 /** The highlight pseudo-elements cannot read the theme's variables in every
     web view, so their colours are written out in a stylesheet of their own. */
-function highlightRules(theme: Theme, note: string): string {
+function highlightRules(theme: Theme, themeRoles: Roles): string {
   const tint = (color: string, alpha: number) => `rgb(${rgb(color).join(' ')} / ${alpha})`;
   const strength = theme.light ? 0.42 : 0.36;
   const rules = Object.entries(HIGHLIGHT_SLOTS).map(
     ([name, slot]) => `::highlight(mark-${name}){background-color:${tint(theme.colors[slot]!, strength)}}`,
   );
   rules.push(
-    `::highlight(note){background-color:${tint(note, 0.16)};text-decoration:underline;text-decoration-color:${note}}`,
+    `::highlight(note){background-color:${tint(themeRoles.note, 0.16)};text-decoration:underline;text-decoration-color:${themeRoles.note}}`,
   );
   // What `/` found: every match tinted, the one the reader is on solid.
-  const { accent, page } = roles(theme);
+  const { accent, page } = themeRoles;
   rules.push(
     `::highlight(find){background-color:${tint(accent, 0.3)}}`,
     `::highlight(find-current){background-color:${accent};color:${page}}`,
@@ -169,14 +169,17 @@ const SYNTAX_SLOTS = {
 
 export function applyTheme(theme: Theme) {
   const style = document.documentElement.style;
-  for (const [role, color] of Object.entries(roles(theme))) {
+  const themeRoles = roles(theme);
+  for (const [role, color] of Object.entries(themeRoles)) {
     style.setProperty(`--${role}`, color);
   }
   style.setProperty('--shadow', theme.light ? 'rgb(0 0 0 / 0.1)' : 'rgb(0 0 0 / 0.4)');
+  style.setProperty('--edge-light', theme.light ? '#efe8d6' : '#8a8478');
+  style.setProperty('--edge-dark', theme.light ? '#cfc7b3' : '#6c675d');
   for (const [name, slot] of Object.entries(HIGHLIGHT_SLOTS)) {
     style.setProperty(`--mark-${name}`, theme.colors[slot]!);
   }
-  const { page, muted, text } = roles(theme);
+  const { page, muted, text } = themeRoles;
   for (const [name, slot] of Object.entries(SYNTAX_SLOTS)) {
     // A theme's comment grey can be too faint to read on its own page.
     const color = theme.colors[slot]!;
@@ -189,7 +192,7 @@ export function applyTheme(theme: Theme) {
     sheet.id = 'highlight-colors';
     document.head.append(sheet);
   }
-  sheet.textContent = highlightRules(theme, roles(theme).note);
+  sheet.textContent = highlightRules(theme, themeRoles);
   style.setProperty('color-scheme', theme.light ? 'light' : 'dark');
 }
 

@@ -6,23 +6,24 @@
 
 use crate::search::{self, Hit};
 use bookokrat::pdf::synctex::{SyncTexCommand, SyncTexListener, SyncTexScanner};
-use bookokrat::pdf::{
-    CellSize, Command, LinkTarget, PageData, RenderResponse, RenderService, RequestId, TocEntry,
-    TocTarget,
-};
+use bookokrat::pdf::{PageData, RenderResponse, RenderService, RequestId, TocEntry, TocTarget};
 use bookokrat::search_engine::SearchLine;
 use image::ImageEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use ratatui::layout::Rect;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const WORKERS: usize = 3;
 const CACHED_PAGES: usize = 24;
+/// Maximum uncompressed pixel bytes held in the PDF page cache (160 MiB).
+const PAGE_CACHE_MAX_BYTES: usize = 160 * 1024 * 1024;
+/// Maximum encoded PNG bytes held in the PNG cache (64 MiB).
+const PNG_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// Pages waiting to be drawn beyond this many are dropped, oldest first:
 /// they were asked for on the way past and are no longer on screen.
 const QUEUE_LIMIT: usize = 12;
@@ -67,15 +68,101 @@ pub struct Reloaded {
     pub number_offset: Option<i32>,
 }
 
+pub(crate) struct PngCache {
+    generation: u64,
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    order: VecDeque<(usize, u16)>,
+    entries: HashMap<(usize, u16), Arc<Vec<u8>>>,
+}
+
+impl PngCache {
+    pub(crate) fn new() -> Self {
+        Self::with_limits(CACHED_PAGES, PNG_CACHE_MAX_BYTES)
+    }
+
+    pub(crate) fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            generation: 0,
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1),
+            total_bytes: 0,
+            order: VecDeque::new(),
+            entries: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn get(&mut self, generation: u64, key: (usize, u16)) -> Option<Arc<Vec<u8>>> {
+        if self.generation != generation {
+            self.clear(generation);
+            return None;
+        }
+        let hit = self.entries.get(&key).cloned()?;
+        // True LRU: promote accessed key to most-recently-used position.
+        if let Some(pos) = self.order.iter().position(|k| *k == key) {
+            self.order.remove(pos);
+            self.order.push_back(key);
+        }
+        Some(hit)
+    }
+
+    pub(crate) fn insert(&mut self, generation: u64, key: (usize, u16), bytes: Arc<Vec<u8>>) {
+        if self.generation != generation {
+            self.clear(generation);
+        }
+        let added = bytes.len();
+        if let Some(prev) = self.entries.insert(key, bytes) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.len());
+            if let Some(pos) = self.order.iter().position(|k| *k == key) {
+                self.order.remove(pos);
+            }
+        }
+        self.order.push_back(key);
+        self.total_bytes += added;
+        while (self.order.len() > self.max_entries || self.total_bytes > self.max_bytes)
+            && self.order.len() > 1
+        {
+            if let Some(oldest) = self.order.pop_front()
+                && let Some(evicted) = self.entries.remove(&oldest)
+            {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+            }
+        }
+    }
+
+    pub(crate) fn clear(&mut self, generation: u64) {
+        self.generation = generation;
+        self.total_bytes = 0;
+        self.order.clear();
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// A way to ask the open document for pages from any thread.
 #[derive(Clone)]
 pub struct Handle {
-    tx: mpsc::Sender<Cmd>,
+    tx: flume::Sender<Cmd>,
+    generation: Arc<AtomicU64>,
+    pngs: Arc<Mutex<PngCache>>,
 }
 
 impl Handle {
     /// A page drawn `width` pixels wide. Waits for it to be drawn.
     pub fn page(&self, page: usize, width: u16) -> Result<Arc<PageData>, String> {
+        if width == 0 {
+            return Err("Invalid page width (0)".to_string());
+        }
         let (reply, answer) = mpsc::channel();
         self.tx
             .send(Cmd::Page { page, width, reply })
@@ -85,7 +172,39 @@ impl Handle {
             .map_err(|_| format!("Page {} took too long to draw", page + 1))?
     }
 
+    /// A page drawn `width` pixels wide as PNG bytes, reusing cached encodings
+    /// while the document's look and version stay the same.
+    pub fn png(&self, page: usize, width: u16) -> Result<Arc<Vec<u8>>, String> {
+        if width == 0 {
+            return Err("Invalid page width (0)".to_string());
+        }
+        let epoch = self.generation.load(Ordering::Acquire);
+        if let Some(cached) = self
+            .pngs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(epoch, (page, width))
+        {
+            return Ok(cached);
+        }
+        let data = self.page(page, width)?;
+        let encoded = Arc::new(png(&data)?);
+        let now = self.generation.load(Ordering::Acquire);
+        if now == epoch {
+            self.pngs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(epoch, (page, width), encoded.clone());
+        }
+        Ok(encoded)
+    }
+
     pub fn set_look(&self, look: Look) {
+        let next = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.pngs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear(next);
         let _ = self.tx.send(Cmd::Look(look));
     }
 
@@ -169,12 +288,12 @@ impl TextSource {
             .collect()
     }
 
-    /// Each page's text the way `/` compares it.
-    pub fn folded(&self) -> Vec<String> {
+    /// Each page's text the way `/` compares it, built from already-extracted lines.
+    pub fn folded_from(&self, extracted: &[(usize, Vec<SearchLine>)]) -> Vec<String> {
         let mut pages = vec![String::new(); self.pages];
-        for (index, lines) in self.lines() {
+        for (index, lines) in extracted {
             let text: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
-            if let Some(page) = pages.get_mut(index) {
+            if let Some(page) = pages.get_mut(*index) {
                 *page = fold(&text.join(" "));
             }
         }
@@ -266,29 +385,28 @@ struct Waiting {
     reply: PageReply,
 }
 
-/// Owns the render service: takes requests, hands out finished pages.
+/// Owns the render service: takes requests and hands out finished pages using
+/// event-driven `flume::Selector` (zero polling, per-width rendering, no
+/// unsolicited page-0 renders).
 fn pump(
     path: PathBuf,
     look: Look,
-    rx: mpsc::Receiver<Cmd>,
+    rx: flume::Receiver<Cmd>,
     ready: mpsc::Sender<Result<bookokrat::pdf::DocumentInfo, String>>,
+    generation: Arc<AtomicU64>,
+    pngs: Arc<Mutex<PngCache>>,
     on_reload: impl Fn(Reloaded),
 ) {
     let (black, white) = look.colors();
-    let mut service = RenderService::with_config(
+    let mut service = RenderService::with_desktop_config(
         path.clone(),
-        CellSize::new(1, 1),
         black,
         white,
+        look.tint_images,
         WORKERS,
         CACHED_PAGES,
-        0,
+        PAGE_CACHE_MAX_BYTES,
     );
-    let mut tinted = true;
-    if !look.tint_images {
-        service.apply_command(Command::ToggleInvertImages);
-        tinted = false;
-    }
     match service.document_info() {
         Some(info) => {
             let _ = ready.send(Ok(info.clone()));
@@ -299,11 +417,10 @@ fn pump(
         }
     }
 
-    let mut width = 0u16;
     // Newest last; pages are drawn newest first, since those are the ones
     // on screen now.
     let mut queue: Vec<Waiting> = Vec::new();
-    let mut drawing: HashMap<RequestId, usize> = HashMap::new();
+    let mut drawing: HashMap<RequestId, (usize, u16)> = HashMap::new();
     let mut waiting: Vec<Waiting> = Vec::new();
     let fail = |list: &mut Vec<Waiting>, why: &str| {
         for item in list.drain(..) {
@@ -311,41 +428,12 @@ fn pump(
         }
     };
 
-    loop {
-        let idle = queue.is_empty() && waiting.is_empty();
-        let pause = Duration::from_millis(if idle { 100 } else { 2 });
-        match rx.recv_timeout(pause) {
-            Ok(Cmd::Page {
-                page,
-                width: wanted,
-                reply,
-            }) => queue.push(Waiting {
-                page,
-                width: wanted,
-                reply,
-            }),
-            Ok(Cmd::Look(next)) => {
-                fail(&mut queue, "The page colours changed");
-                fail(&mut waiting, "The page colours changed");
-                drawing.clear();
-                let (black, white) = next.colors();
-                service.apply_command(Command::SetColors { black, white });
-                if next.tint_images != tinted {
-                    service.apply_command(Command::ToggleInvertImages);
-                    tinted = next.tint_images;
-                }
-            }
-            Ok(Cmd::Watch(on)) => {
-                if on {
-                    service.enable_watching();
-                } else {
-                    service.disable_watching();
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
+    enum Event {
+        Cmd(Result<Cmd, flume::RecvError>),
+        Resp(Result<RenderResponse, flume::RecvError>),
+    }
 
+    loop {
         while queue.len() > QUEUE_LIMIT {
             let dropped = queue.remove(0);
             let _ = dropped
@@ -353,70 +441,103 @@ fn pump(
                 .send(Err("Skipped: the page is no longer on screen".to_string()));
         }
         while drawing.len() < WORKERS {
-            let Some(next) = queue.last() else { break };
-            if next.width != width {
-                // The service draws at one width at a time; pages on
-                // their way at the old one are let finish first.
-                if !waiting.is_empty() {
-                    break;
-                }
-                width = next.width;
-                drawing.clear();
-                service.apply_command(Command::SetArea(Rect::new(0, 0, width, 1)));
-            }
             let Some(next) = queue.pop() else { break };
-            if let Some(data) = service.get_cached_page(next.page) {
+            if next.width == 0 {
+                let _ = next.reply.send(Err("Invalid page width (0)".to_string()));
+                continue;
+            }
+            if let Some(data) = service.get_cached_page_at_width(next.page, next.width) {
                 let _ = next.reply.send(Ok(data));
                 continue;
             }
-            if !waiting.iter().any(|w| w.page == next.page) {
-                let id = service.request_page(next.page);
-                drawing.insert(id, next.page);
+            let key = (next.page, next.width);
+            if !waiting.iter().any(|w| (w.page, w.width) == key) {
+                let id = service.request_page_at_width(next.page, next.width);
+                drawing.insert(id, key);
             }
             waiting.push(next);
         }
 
-        for response in service.poll_responses() {
-            match response {
-                RenderResponse::Page { id, page, data, .. } => {
-                    drawing.remove(&id);
-                    waiting.retain(|w| {
-                        if w.page == page {
-                            let _ = w.reply.send(Ok(data.clone()));
-                        }
-                        w.page != page
-                    });
+        let event = {
+            let resp_rx = service.response_receiver().clone();
+            flume::Selector::new()
+                .recv(&rx, Event::Cmd)
+                .recv(&resp_rx, Event::Resp)
+                .wait()
+        };
+
+        match event {
+            Event::Cmd(Ok(Cmd::Page { page, width, reply })) => {
+                queue.push(Waiting { page, width, reply });
+            }
+            Event::Cmd(Ok(Cmd::Look(next))) => {
+                fail(&mut queue, "The page colours changed");
+                fail(&mut waiting, "The page colours changed");
+                drawing.clear();
+                let (black, white) = next.colors();
+                service.set_look_passive(black, white, next.tint_images);
+            }
+            Event::Cmd(Ok(Cmd::Watch(on))) => {
+                if on {
+                    service.enable_watching();
+                } else {
+                    service.disable_watching();
                 }
-                RenderResponse::Error { id, error } => {
-                    let Some(page) = drawing.remove(&id) else {
-                        log::error!("The render service reported: {error}");
-                        continue;
-                    };
-                    log::error!("Failed to draw page {page} of {path:?}: {error}");
-                    let message = format!("Failed to draw page {}: {error}", page + 1);
-                    waiting.retain(|w| {
-                        if w.page == page {
-                            let _ = w.reply.send(Err(message.clone()));
-                        }
-                        w.page != page
-                    });
-                }
-                RenderResponse::Reloaded { .. } => {
-                    fail(&mut queue, "The document was reloaded");
-                    fail(&mut waiting, "The document was reloaded");
-                    drawing.clear();
-                    let info = service.document_info();
-                    match page_sizes(&path) {
-                        Ok(pages) => on_reload(Reloaded {
-                            pages,
-                            toc: info.map(|info| info.toc.clone()).unwrap_or_default(),
-                            number_offset: info
-                                .and_then(|info| number_offset(&info.page_number_samples)),
-                        }),
-                        Err(e) => log::error!("Failed to measure the reloaded document: {e}"),
+            }
+            Event::Cmd(Err(_)) | Event::Resp(Err(_)) => break,
+            Event::Resp(Ok(raw_response)) => {
+                let Some(response) = service.handle_response(raw_response) else {
+                    continue;
+                };
+                match response {
+                    RenderResponse::Page { id, data, .. } => {
+                        let Some(key) = drawing.remove(&id) else {
+                            continue;
+                        };
+                        waiting.retain(|w| {
+                            if (w.page, w.width) == key {
+                                let _ = w.reply.send(Ok(data.clone()));
+                                false
+                            } else {
+                                true
+                            }
+                        });
                     }
+                    RenderResponse::Error { id, error } => {
+                        let Some(key) = drawing.remove(&id) else {
+                            log::error!("The render service reported: {error}");
+                            continue;
+                        };
+                        log::error!("Failed to draw page {} of {path:?}: {error}", key.0);
+                        let message = format!("Failed to draw page {}: {error}", key.0 + 1);
+                        waiting.retain(|w| {
+                            if (w.page, w.width) == key {
+                                let _ = w.reply.send(Err(message.clone()));
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                    RenderResponse::Reloaded { .. } => {
+                        let next = generation.fetch_add(1, Ordering::AcqRel) + 1;
+                        pngs.lock().unwrap_or_else(|e| e.into_inner()).clear(next);
+                        fail(&mut queue, "The document was reloaded");
+                        fail(&mut waiting, "The document was reloaded");
+                        drawing.clear();
+                        let info = service.document_info();
+                        match page_sizes(&path) {
+                            Ok(pages) => on_reload(Reloaded {
+                                pages,
+                                toc: info.map(|info| info.toc.clone()).unwrap_or_default(),
+                                number_offset: info
+                                    .and_then(|info| number_offset(&info.page_number_samples)),
+                            }),
+                            Err(e) => log::error!("Failed to measure the reloaded document: {e}"),
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
     }
@@ -437,12 +558,16 @@ impl OpenPdf {
         if pages.is_empty() {
             return Err(format!("{path} has no pages"));
         }
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = flume::unbounded();
         let (ready_tx, ready) = mpsc::channel();
+        let generation = Arc::new(AtomicU64::new(0));
+        let pngs = Arc::new(Mutex::new(PngCache::new()));
         let pump_path = file.clone();
+        let pump_gen = generation.clone();
+        let pump_pngs = pngs.clone();
         std::thread::Builder::new()
             .name("pdf-pages".into())
-            .spawn(move || pump(pump_path, look, rx, ready_tx, on_reload))
+            .spawn(move || pump(pump_path, look, rx, ready_tx, pump_gen, pump_pngs, on_reload))
             .map_err(|e| format!("Failed to start the page renderer: {e}"))?;
         let info = ready
             .recv()
@@ -463,7 +588,11 @@ impl OpenPdf {
             pages,
             toc: info.toc,
             number_offset: number_offset(&info.page_number_samples),
-            handle: Handle { tx },
+            handle: Handle {
+                tx,
+                generation,
+                pngs,
+            },
             synctex,
             _synctex_listener: listener,
             engine: None,
@@ -549,6 +678,16 @@ impl OpenPdf {
         self.engine = None;
         self.folded = None;
         self.text_version += 1;
+        // Refresh SyncTeX sidecar data after TeX recompiles the PDF.
+        self.synctex = SyncTexScanner::find_synctex_file(Path::new(&self.path))
+            .and_then(|sidecar| {
+                SyncTexScanner::open(&sidecar)
+                    .inspect_err(|e| {
+                        log::error!("Failed to reload SyncTeX data from {sidecar:?}: {e}")
+                    })
+                    .ok()
+            })
+            .map(Arc::new);
     }
 
     pub fn text_source(&self) -> TextSource {
@@ -695,12 +834,15 @@ pub struct LinkDto {
     pub y1: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page: Option<usize>,
+    /// Target vertical fraction (`0..1`) on `page`, when the PDF link specifies one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 }
 
-/// The text and links of a drawn page. Positions are fractions of the
-/// page's width and height, so they hold at any zoom.
+/// The text and links of a page. Positions are fractions of the page's width
+/// and height, so they hold at any zoom and require no rasterization.
 #[derive(Serialize)]
 pub struct PageLayer {
     pub page: usize,
@@ -708,44 +850,227 @@ pub struct PageLayer {
     pub links: Vec<LinkDto>,
 }
 
-pub fn layer(data: &PageData) -> PageLayer {
-    let width = data.img_data.width_px.max(1) as f32;
-    let height = data.img_data.height_px.max(1) as f32;
-    PageLayer {
-        page: data.page_num,
-        lines: data
-            .line_bounds
-            .iter()
-            .filter(|line| !line.chars.is_empty())
-            .map(|line| LineDto {
-                x0: line.x0 / width,
-                y0: line.y0 / height,
-                x1: line.x1 / width,
-                y1: line.y1 / height,
-                block: line.block_id,
-                text: line.chars.iter().map(|ch| ch.c).collect(),
-                xs: line.chars.iter().map(|ch| ch.x / width).collect(),
-            })
-            .collect(),
-        links: data
-            .link_rects
-            .iter()
-            .map(|link| {
-                let (page, url) = match &link.target {
-                    LinkTarget::Internal { page } => (Some(*page), None),
-                    LinkTarget::External { uri } => (None, Some(uri.clone())),
-                };
-                LinkDto {
-                    x0: link.x0 as f32 / width,
-                    y0: link.y0 as f32 / height,
-                    x1: link.x1 as f32 / width,
-                    y1: link.y1 as f32 / height,
-                    page,
-                    url,
-                }
-            })
-            .collect(),
+/// Extracts text lines and links directly from the document in page-point
+/// coordinates (normalized to `0..1`), decoupled from rasterization and zoom.
+pub fn extract_page_layer(path: &Path, page_num: usize) -> Result<PageLayer, String> {
+    if is_djvu(path) {
+        return extract_djvu_page_layer(path, page_num);
     }
+    extract_pdf_page_layer(path, page_num)
+}
+
+fn extract_pdf_page_layer(path: &Path, page_num: usize) -> Result<PageLayer, String> {
+    use mupdf::destination::DestinationKind;
+    use mupdf::text_page::TextBlockType;
+    use mupdf::TextPageFlags;
+
+    let doc = mupdf::Document::open(path.to_string_lossy().as_ref())
+        .map_err(|e| format!("Failed to open {path:?}: {e}"))?;
+    let page = doc
+        .load_page(page_num as i32)
+        .map_err(|e| format!("Failed to load page {}: {e}", page_num + 1))?;
+    let bounds = page
+        .bounds()
+        .map_err(|e| format!("Failed to measure page {}: {e}", page_num + 1))?;
+    let origin_x = bounds.x0;
+    let origin_y = bounds.y0;
+    let width = (bounds.x1 - bounds.x0).max(1.0);
+    let height = (bounds.y1 - bounds.y0).max(1.0);
+
+    let mut lines = Vec::new();
+    if let Ok(text_page) = page.to_text_page(TextPageFlags::empty()) {
+        let mut block_id = 0usize;
+        for block in text_page.blocks() {
+            if block.r#type() != TextBlockType::Text {
+                continue;
+            }
+            for line in block.lines() {
+                let bbox = line.bounds();
+                let mut text = String::new();
+                let mut xs = Vec::new();
+                for ch in line.chars() {
+                    if let Some(c) = ch.char() {
+                        text.push(c);
+                        xs.push((ch.origin().x - origin_x) / width);
+                    }
+                }
+                if !text.is_empty() {
+                    lines.push(LineDto {
+                        x0: (bbox.x0 - origin_x) / width,
+                        y0: (bbox.y0 - origin_y) / height,
+                        x1: (bbox.x1 - origin_x) / width,
+                        y1: (bbox.y1 - origin_y) / height,
+                        block: block_id,
+                        text,
+                        xs,
+                    });
+                }
+            }
+            block_id += 1;
+        }
+    }
+
+    let mut links = Vec::new();
+    if let Ok(page_links) = page.links() {
+        for link in page_links {
+            let rect = link.bounds;
+            if rect.is_empty() {
+                continue;
+            }
+            let (dest_page, dest_y, url) = if let Some(dest) = link.dest {
+                let target_page = dest.loc.page_number as usize;
+                let top_pt = match dest.kind {
+                    DestinationKind::XYZ { top: Some(top), .. }
+                    | DestinationKind::FitH { top }
+                    | DestinationKind::FitR { top, .. } => Some(top),
+                    _ => None,
+                };
+                let dest_y = top_pt.and_then(|top| {
+                    let target_bounds = doc
+                        .load_page(target_page as i32)
+                        .and_then(|p| p.bounds())
+                        .ok()?;
+                    let target_h = (target_bounds.y1 - target_bounds.y0).max(1.0);
+                    Some(((top - target_bounds.y0) / target_h).clamp(0.0, 1.0))
+                });
+                (Some(target_page), dest_y, None)
+            } else if !link.uri.is_empty() {
+                (None, None, Some(link.uri))
+            } else {
+                continue;
+            };
+            links.push(LinkDto {
+                x0: (rect.x0.min(rect.x1) - origin_x) / width,
+                y0: (rect.y0.min(rect.y1) - origin_y) / height,
+                x1: (rect.x0.max(rect.x1) - origin_x) / width,
+                y1: (rect.y0.max(rect.y1) - origin_y) / height,
+                page: dest_page,
+                y: dest_y,
+                url,
+            });
+        }
+    }
+
+    Ok(PageLayer {
+        page: page_num,
+        lines,
+        links,
+    })
+}
+
+fn extract_djvu_page_layer(path: &Path, page_num: usize) -> Result<PageLayer, String> {
+    use rdjvu::TextZoneKind;
+
+    let doc = rdjvu::Document::open(path).map_err(|e| format!("Failed to open {path:?}: {e}"))?;
+    let page = doc
+        .page(page_num)
+        .map_err(|e| format!("Failed to load page {}: {e}", page_num + 1))?;
+    let width = (page.display_width() as f32).max(1.0);
+    let height = (page.display_height() as f32).max(1.0);
+    let Ok(Some(text_layer)) = page.text_layer() else {
+        return Ok(PageLayer {
+            page: page_num,
+            lines: Vec::new(),
+            links: Vec::new(),
+        });
+    };
+    let Some(ref root) = text_layer.root else {
+        return Ok(PageLayer {
+            page: page_num,
+            lines: Vec::new(),
+            links: Vec::new(),
+        });
+    };
+
+    fn collect_lines(
+        zone: &rdjvu::TextZone,
+        full_text: &str,
+        width: f32,
+        height: f32,
+        block_id: &mut usize,
+        out: &mut Vec<LineDto>,
+    ) {
+        match zone.kind {
+            TextZoneKind::Line => {
+                let start = zone.text_start.min(full_text.len());
+                let end = (zone.text_start + zone.text_len).min(full_text.len());
+                let text = full_text
+                    .get(start..end)
+                    .unwrap_or("")
+                    .trim_end_matches(['\r', '\n']);
+                if !text.is_empty() {
+                    let x0 = (zone.x as f32 / width).clamp(0.0, 1.0);
+                    let x1 = ((zone.x + zone.width) as f32 / width).clamp(0.0, 1.0);
+                    // DjVu Y is bottom-up; flip to top-down 0..1.
+                    let y0 = (1.0 - (zone.y + zone.height) as f32 / height).clamp(0.0, 1.0);
+                    let y1 = (1.0 - zone.y as f32 / height).clamp(0.0, 1.0);
+                    let chars: Vec<char> = text.chars().collect();
+                    let span = (x1 - x0).max(0.0);
+                    let n = chars.len().max(1) as f32;
+                    let xs = (0..chars.len()).map(|i| x0 + span * (i as f32 / n)).collect();
+                    out.push(LineDto {
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        block: *block_id,
+                        text: text.to_string(),
+                        xs,
+                    });
+                }
+            }
+            TextZoneKind::Paragraph | TextZoneKind::Region | TextZoneKind::Column => {
+                *block_id += 1;
+                for child in &zone.children {
+                    collect_lines(child, full_text, width, height, block_id, out);
+                }
+            }
+            _ => {
+                for child in &zone.children {
+                    collect_lines(child, full_text, width, height, block_id, out);
+                }
+            }
+        }
+    }
+
+    let mut lines = Vec::new();
+    let mut block_id = 0usize;
+    collect_lines(root, &text_layer.text, width, height, &mut block_id, &mut lines);
+
+    Ok(PageLayer {
+        page: page_num,
+        lines,
+        links: Vec::new(),
+    })
+}
+
+/// Renders the first page of a DjVu document scaled to `max_width` for library covers.
+pub fn render_djvu_cover(path: &Path, max_width: u32) -> Result<image::DynamicImage, String> {
+    let doc = rdjvu::Document::open(path).map_err(|e| format!("Failed to open {path:?}: {e}"))?;
+    let page = doc
+        .page(0)
+        .map_err(|e| format!("Failed to load page 1 of {path:?}: {e}"))?;
+    let native_w = page.display_width().max(1);
+    let native_h = page.display_height().max(1);
+    let target_w = native_w.min(max_width).max(1);
+    let target_h = ((native_h as f64 * target_w as f64 / native_w as f64).round() as u32).max(1);
+    let pixmap = if target_w >= native_w && target_h >= native_h {
+        page.render()
+    } else {
+        page.render_aa(target_w, target_h, 0.0)
+    }
+    .map_err(|e| format!("Failed to render first page of {path:?}: {e}"))?;
+    let pixel_count = pixmap.width as usize * pixmap.height as usize;
+    let mut rgb = Vec::with_capacity(pixel_count * 3);
+    for i in 0..pixel_count {
+        let base = i * 4;
+        rgb.push(pixmap.data[base]);
+        rgb.push(pixmap.data[base + 1]);
+        rgb.push(pixmap.data[base + 2]);
+    }
+    image::RgbImage::from_raw(pixmap.width, pixmap.height, rgb)
+        .map(image::DynamicImage::ImageRgb8)
+        .ok_or_else(|| format!("The first page of {path:?} came out the wrong size"))
 }
 
 /// The page a contents entry leads to, if it leads into the document.
@@ -776,3 +1101,46 @@ pub struct View {
 }
 
 pub type Shared = Mutex<Option<OpenPdf>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn png_cache_evicts_lru_and_enforces_byte_budget() {
+        let mut cache = PngCache::with_limits(4, 10);
+        cache.insert(1, (0, 800), Arc::new(vec![0u8; 4]));
+        cache.insert(1, (1, 800), Arc::new(vec![0u8; 4]));
+        assert_eq!(cache.total_bytes(), 8);
+
+        // Promote page 0 so page 1 becomes least-recently-used.
+        assert!(cache.get(1, (0, 800)).is_some());
+
+        // Inserting 5 bytes exceeds budget (8 + 5 = 13 > 10), evicting page 1 first.
+        cache.insert(1, (2, 800), Arc::new(vec![0u8; 5]));
+        assert!(cache.get(1, (1, 800)).is_none());
+        assert!(cache.get(1, (0, 800)).is_some());
+        assert!(cache.get(1, (2, 800)).is_some());
+        assert_eq!(cache.total_bytes(), 9);
+        assert_eq!(cache.len(), 2);
+
+        // Generation change clears cache.
+        assert!(cache.get(2, (0, 800)).is_none());
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.total_bytes(), 0);
+    }
+
+    #[test]
+    fn fold_normalizes_quotes_dashes_and_whitespace() {
+        assert_eq!(
+            fold("  “Hello”—‘world’\t\n  again  "),
+            "\"hello\"-'world' again"
+        );
+    }
+
+    #[test]
+    fn number_offset_requires_consensus() {
+        assert_eq!(number_offset(&[(10, 1)]), None);
+        assert_eq!(number_offset(&[(10, 1), (11, 2), (12, 3), (5, 99)]), Some(-9));
+    }
+}

@@ -27,6 +27,7 @@ const GUESS_RELEVANCE = 7;
 /** Guessing reads the block once per language, so long blocks are left plain. */
 const GUESS_LIMIT = 6000;
 
+const CACHE_LIMIT = 256;
 const done = new Map<string, string | null>();
 
 /** A code block as HTML with its syntax marked up, or null to show it plain. */
@@ -35,7 +36,11 @@ export function highlight(code: string, lang: string | undefined): string | null
   if (name === 'math' || name.startsWith('failed')) return null;
   const key = `${name}\n${code}`;
   const known = done.get(key);
-  if (known !== undefined) return known;
+  if (known !== undefined) {
+    done.delete(key);
+    done.set(key, known);
+    return known;
+  }
   let html: string | null = null;
   try {
     if (name && hljs.getLanguage(name)) {
@@ -46,6 +51,10 @@ export function highlight(code: string, lang: string | undefined): string | null
     }
   } catch (e) {
     console.warn(`Could not colour a ${name || 'code'} block: ${e}`);
+  }
+  if (done.size >= CACHE_LIMIT) {
+    const oldest = done.keys().next().value;
+    if (oldest !== undefined) done.delete(oldest);
   }
   done.set(key, html);
   return html;

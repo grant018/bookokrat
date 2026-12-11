@@ -7,6 +7,8 @@
     printed: number | null;
     themed: boolean;
     watching: boolean;
+    zoom: number;
+    fitMode: 'custom' | 'fit-width';
   };
 
   /** Space between pages, around them, and the widest a page is first shown. */
@@ -22,14 +24,14 @@
 </script>
 
 <script lang="ts">
-  import { tick, untrack } from 'svelte';
+  import { flushSync, tick, untrack } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
   import { api, pdfPage, type Annotation, type PdfLayer, type PdfMeta, type PdfSpot } from './api';
-  import { Finder } from './find';
   import type { JumpLocation } from './jumps';
   import {
     blockAt,
     boxes,
+    findInLayer,
     layerHtml,
     nearest,
     ordered,
@@ -40,6 +42,7 @@
     type Caret,
     type Sel,
   } from './pdftext';
+  import Preview, { type PreviewContent } from './Preview.svelte';
   import { prefs } from './prefs.svelte';
   import { SmoothScroller } from './scroller';
   import { pageColors } from './themes';
@@ -79,11 +82,24 @@
   let pagesEl: HTMLElement;
   let scroller: SmoothScroller;
   let vim: Vim | undefined;
-  let finder: Finder | undefined;
 
   let viewWidth = $state(0);
   let viewHeight = $state(0);
   let scrollTop = $state(0);
+  let dpr = $state(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
+  let fitMode = $state<'custom' | 'fit-width'>('custom');
+  /** Focal point preserved across zoom changes (pointer or viewport center). */
+  let zoomFocus: {
+    page: number;
+    fx: number;
+    fy: number;
+    clientX: number;
+    clientY: number;
+  } | null = null;
+  let preview = $state<{ around: DOMRect; content: PreviewContent } | null>(null);
+  let hoverTimer: ReturnType<typeof setTimeout> | undefined;
+  let hideTimer: ReturnType<typeof setTimeout> | undefined;
+  let overCard = false;
   // The view is made afresh for each document, so what the document
   // says of itself is read once, here.
   const opened = untrack(() => meta);
@@ -104,6 +120,7 @@
   let arrived = $state.raw<{ page: number; y0: number; y1: number } | null>(null);
 
   const layers = new SvelteMap<number, PdfLayer>();
+  const layerPromises = new Map<number, Promise<PdfLayer | undefined>>();
   /** The picture each page is showing, once it has loaded. */
   const pictures = new SvelteMap<number, string>();
   const loading = new Map<number, string>();
@@ -117,15 +134,53 @@
   let press: { at: Caret | null; x: number; y: number; moved: boolean } | null = null;
   let query = '';
   let queryPages: { query: string; pages: number[] } | null = null;
+  let findSeq = 0;
+  /** The per-character DOM layer is only needed while Vim cursor mode is
+      active (or while a replay script locates words); normal mouse reading
+      and `/` find work directly from `layers` without building DOM nodes. */
+  let vimActive = $state(false);
+  let textDomForced = $state(false);
+  let needTextDom = $derived(vimActive || textDomForced);
 
   let spread = $derived(prefs.saved.pdf_spread);
+  let spreadOffset = $derived(prefs.saved.pdf_spread_offset);
   let paged = $derived(prefs.saved.pdf_paged);
 
-  /** The pages in rows: one to a row, or two side by side. */
+  let annotationsByPage = $derived.by(() => {
+    const map = new Map<number, Annotation[]>();
+    for (const item of annotations) {
+      const list = map.get(item.chapter);
+      if (list) list.push(item);
+      else map.set(item.chapter, [item]);
+    }
+    return map;
+  });
+
+  let marksByPage = $derived.by(() => {
+    const map = new Map<number, { letter: string; page: number; line: number | null }[]>();
+    for (const mark of marks) {
+      const list = map.get(mark.page);
+      if (list) list.push(mark);
+      else map.set(mark.page, [mark]);
+    }
+    return map;
+  });
+
+  /** The pages in rows: one to a row, or two side by side (optionally leaving
+      the first page on its own as a cover). */
   let groups = $derived.by(() => {
     const out: number[][] = [];
-    for (let index = 0; index < pages.length; index += spread ? 2 : 1) {
-      out.push(spread && index + 1 < pages.length ? [index, index + 1] : [index]);
+    if (!spread) {
+      for (let index = 0; index < pages.length; index++) out.push([index]);
+      return out;
+    }
+    let start = 0;
+    if (spreadOffset && pages.length > 0) {
+      out.push([0]);
+      start = 1;
+    }
+    for (let index = start; index < pages.length; index += 2) {
+      out.push(index + 1 < pages.length ? [index, index + 1] : [index]);
     }
     return out;
   });
@@ -148,12 +203,20 @@
     return members.map((index) => [width, (width * size(index)[1]) / size(index)[0]]);
   }
 
+  /** Effective zoom factor: reactive to viewport size when `fitMode === 'fit-width'`. */
+  let effectiveZoom = $derived.by(() => {
+    if (fitMode === 'fit-width' && viewWidth > 0 && viewHeight > 0) {
+      return Math.max(ZOOM.min, Math.min(ZOOM.max, widthZoom()));
+    }
+    return prefs.saved.pdf_zoom;
+  });
+
   /** Where every page lies in the scrolled content. In page mode only the
       row on screen is laid out. */
   let layout = $derived.by(() => {
     const rows: Row[] = [];
     if (viewWidth === 0 || viewHeight === 0) return { rows, width: 0, height: 0 };
-    const zoom = prefs.saved.pdf_zoom;
+    const zoom = effectiveZoom;
     const shownGroups = paged ? groups.slice(turned, turned + 1) : groups;
     let top = PAD;
     let widest = 0;
@@ -188,21 +251,47 @@
     return { rows, width, height };
   });
 
-  /** The pages near enough to the view to be kept on the page. */
+  /** Binary search: first row whose bottom edge is >= `y`. */
+  function lowerBoundRow(y: number): number {
+    const rows = layout.rows;
+    let lo = 0;
+    let hi = rows.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      const row = rows[mid]!;
+      if (row.top + row.height < y) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  /** The pages near enough to the view to be kept on the page (O(log N)). */
   let mounted = $derived.by(() => {
-    const lo = scrollTop - viewHeight;
-    const hi = scrollTop + 2 * viewHeight;
-    return layout.rows
-      .filter((row) => paged || (row.top + row.height >= lo && row.top <= hi))
-      .flatMap((row) => row.pages);
+    const rows = layout.rows;
+    if (paged) return rows.flatMap((row) => row.pages);
+    const loY = scrollTop - viewHeight;
+    const hiY = scrollTop + 2 * viewHeight;
+    const start = lowerBoundRow(loY);
+    const out: Placed[] = [];
+    for (let i = start; i < rows.length; i++) {
+      const row = rows[i]!;
+      if (row.top > hiY) break;
+      out.push(...row.pages);
+    }
+    return out;
   });
 
   function rowOf(page: number): number {
-    return Math.min(groups.length - 1, Math.max(0, spread ? page >> 1 : page));
+    if (!spread) return Math.min(groups.length - 1, Math.max(0, page));
+    const row = spreadOffset ? (page === 0 ? 0 : Math.floor((page + 1) / 2)) : page >> 1;
+    return Math.min(groups.length - 1, Math.max(0, row));
   }
 
   function rowAt(top: number): Row | undefined {
-    return layout.rows.find((row) => row.top + row.height > top + PAD) ?? layout.rows.at(-1);
+    const rows = layout.rows;
+    if (rows.length === 0) return undefined;
+    const idx = lowerBoundRow(top + PAD + 0.001);
+    return rows[Math.min(idx, rows.length - 1)];
   }
 
   /** The page at the top of the view and how far down it the view starts. */
@@ -223,6 +312,7 @@
   }
 
   function report() {
+    hidePreview();
     if (frame) return;
     frame = requestAnimationFrame(() => {
       frame = 0;
@@ -243,6 +333,7 @@
       {
         onchange: () => {
           const mode = vim?.mode ?? 'reading';
+          vimActive = mode !== 'reading';
           if (mode === 'visual' || mode === 'visual-line') selection = null;
           onvim(mode, vim?.pending ?? '');
         },
@@ -252,32 +343,81 @@
       },
       { paged: true },
     );
-    finder = new Finder(pagesEl, false);
+    const onWheel = (event: WheelEvent) => {
+      if (!event.ctrlKey && !event.metaKey) return;
+      event.preventDefault();
+      const clamped = Math.max(-120, Math.min(120, event.deltaY));
+      setZoom(effectiveZoom * Math.pow(1.0022, -clamped), {
+        clientX: event.clientX,
+        clientY: event.clientY,
+      });
+    };
+    const onNeedText = () => {
+      if (!textDomForced) {
+        textDomForced = true;
+        flushSync();
+      }
+    };
+    scrollEl.addEventListener('wheel', onWheel, { passive: false });
+    scrollEl.addEventListener('script-need-pdf-text', onNeedText);
     const sizes = new ResizeObserver(() => {
       viewWidth = scrollEl.clientWidth;
       viewHeight = scrollEl.clientHeight;
     });
     sizes.observe(scrollEl);
+    // Reactively re-render sharper pages if the window moves across monitors with different DPR.
+    let mq: MediaQueryList | null = null;
+    const watchDpr = () => {
+      mq?.removeEventListener('change', onDprChange);
+      if (typeof matchMedia !== 'function') return;
+      mq = matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+      mq.addEventListener('change', onDprChange);
+    };
+    const onDprChange = () => {
+      dpr = window.devicePixelRatio || 1;
+      watchDpr();
+    };
+    watchDpr();
     turned = rowOf(opened.view.page);
     return () => {
+      scrollEl.removeEventListener('wheel', onWheel);
+      scrollEl.removeEventListener('script-need-pdf-text', onNeedText);
+      mq?.removeEventListener('change', onDprChange);
       sizes.disconnect();
-      scroller.stop();
+      scroller.destroy();
       vim?.destroy();
       vim = undefined;
       cancelAnimationFrame(frame);
       cancelAnimationFrame(refreshFrame);
       clearTimeout(redrawTimer);
       clearTimeout(arrivedTimer);
+      clearTimeout(hoverTimer);
+      clearTimeout(hideTimer);
     };
   });
 
-  // The pages changed size (the window, the zoom, the layout): the page
-  // that was at the top of the view is put back there.
+  // The pages changed size (the window, the zoom, the layout): preserve the
+  // focal point under the pointer/viewport center when zooming, or restore `anchor`.
   $effect(() => {
     void layout;
     untrack(() => {
       if (layout.rows.length === 0) return;
+      const focus = zoomFocus;
+      zoomFocus = null;
       void tick().then(() => {
+        if (focus) {
+          const placed = findPlaced(focus.page);
+          if (placed) {
+            const view = scrollEl.getBoundingClientRect();
+            const targetX = placed.left + focus.fx * placed.width - (focus.clientX - view.left);
+            const targetY = placed.top + focus.fy * placed.height - (focus.clientY - view.top);
+            scroller.jump(targetY);
+            scrollEl.scrollLeft = Math.max(0, targetX);
+            scrollTop = scrollEl.scrollTop;
+            report();
+            return;
+          }
+        }
         scroller.jump(topOf(anchor));
         scrollTop = scrollEl.scrollTop;
         report();
@@ -295,11 +435,50 @@
       printed: opened.number_offset === null ? null : at + opened.number_offset,
       themed,
       watching,
+      zoom: effectiveZoom,
+      fitMode,
     });
   });
 
   function pixels(width: number): number {
-    return Math.max(16, Math.min(MAX_PIXELS, Math.round(width * devicePixelRatio)));
+    return Math.max(16, Math.min(MAX_PIXELS, Math.round(width * dpr)));
+  }
+
+  function findPlaced(page: number): Placed | undefined {
+    const row = layout.rows[paged ? 0 : rowOf(page)];
+    return row?.pages.find((p) => p.index === page);
+  }
+
+  /** Fetches and caches a page's normalized text/links layer with deduplication and retry. */
+  function fetchLayer(page: number, attempt = 0): Promise<PdfLayer | undefined> {
+    const existing = layers.get(page);
+    if (existing) return Promise.resolve(existing);
+    const pending = layerPromises.get(page);
+    if (pending) return pending;
+    const asked = stamp;
+    const promise = api
+      .pdfLayer(page, 1)
+      .then((layer) => {
+        layerPromises.delete(page);
+        if (asked === stamp) {
+          layers.set(page, layer);
+          if (query) refreshSoon();
+          return layer;
+        }
+        return undefined;
+      })
+      .catch((e) => {
+        layerPromises.delete(page);
+        if (attempt < 2 && asked === stamp) {
+          return new Promise<PdfLayer | undefined>((resolve) =>
+            setTimeout(() => resolve(fetchLayer(page, attempt + 1)), 120 * (attempt + 1)),
+          );
+        }
+        console.warn(`No text for page ${page + 1}: ${e}`);
+        return undefined;
+      });
+    layerPromises.set(page, promise);
+    return promise;
   }
 
   /** Loads a page's picture, and its text if it is not there yet. The
@@ -330,13 +509,7 @@
         });
     }
     if (!layers.has(page)) {
-      const asked = stamp;
-      api
-        .pdfLayer(page, width)
-        .then((layer) => {
-          if (asked === stamp) layers.set(page, layer);
-        })
-        .catch((e) => console.warn(`No text for page ${page + 1}: ${e}`));
+      void fetchLayer(page);
     }
   }
 
@@ -350,9 +523,16 @@
     redrawTimer = setTimeout(
       () => {
         for (const [page, width] of wanted) load(page, width);
-        // Pictures of pages long out of view are let go.
+        // Pictures and text layers of pages long out of view are let go.
         for (const page of [...pictures.keys()]) {
           if (!wanted.some(([index]) => Math.abs(index - page) <= 12)) pictures.delete(page);
+        }
+        for (const page of [...layers.keys()]) {
+          const kept =
+            wanted.some(([index]) => Math.abs(index - page) <= 24) ||
+            (selection && page >= selection.from.page && page <= selection.to.page) ||
+            found.sels.some((sel) => page >= sel.from.page && page <= sel.to.page);
+          if (!kept) layers.delete(page);
         }
       },
       fresh ? 0 : REDRAW_PAUSE_MS,
@@ -391,12 +571,20 @@
   }
 
   function textLayer(el: HTMLElement, layer: PdfLayer | undefined) {
+    let last: PdfLayer | undefined;
     const set = (next: PdfLayer | undefined) => {
+      if (next === last) return;
+      last = next;
       el.innerHTML = next ? layerHtml(next) : '';
       refreshSoon();
     };
     set(layer);
-    return { update: set, destroy: refreshSoon };
+    return {
+      update: set,
+      destroy: () => {
+        refreshSoon();
+      },
+    };
   }
 
   // ── Places in the text ──────────────────────────────────────
@@ -531,10 +719,7 @@
   }
 
   async function layerOf(page: number): Promise<PdfLayer | undefined> {
-    for (let waited = 0; waited < 80 && !layers.has(page); waited++) {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-    return layers.get(page);
+    return layers.get(page) ?? fetchLayer(page);
   }
 
   export function restore(place: { page?: number; offset: number; cursor?: { s: number; i: number } | null }) {
@@ -585,7 +770,17 @@
     goTo(page, 0, true);
   }
 
-  function setZoom(next: number) {
+  function setZoom(next: number, pointer?: { clientX: number; clientY: number }) {
+    const view = scrollEl?.getBoundingClientRect();
+    if (view) {
+      const cx = pointer?.clientX ?? view.left + view.width / 2;
+      const cy = pointer?.clientY ?? view.top + view.height / 2;
+      const spot = spotAt(cx, cy);
+      if (spot) {
+        zoomFocus = { page: spot.page, fx: spot.x, fy: spot.y, clientX: cx, clientY: cy };
+      }
+    }
+    fitMode = 'custom';
     prefs.update({ pdf_zoom: Math.round(Math.max(ZOOM.min, Math.min(ZOOM.max, next)) * 1000) / 1000 });
   }
 
@@ -619,6 +814,7 @@
   export function reloaded(next: [number, number][]) {
     pages = next;
     layers.clear();
+    layerPromises.clear();
     loading.clear();
     queryPages = null;
     stamp += 1;
@@ -634,16 +830,17 @@
         turn(-1);
         return true;
       case 'zoom_in':
-        setZoom(prefs.saved.pdf_zoom * ZOOM.step);
+        setZoom(effectiveZoom * ZOOM.step);
         return true;
       case 'zoom_out':
-        setZoom(prefs.saved.pdf_zoom / ZOOM.step);
+        setZoom(effectiveZoom / ZOOM.step);
         return true;
       case 'zoom_reset':
         setZoom(1);
         return true;
       case 'zoom_fit_width':
-        setZoom(widthZoom());
+        fitMode = 'fit-width';
+        prefs.update({ pdf_zoom: Math.round(Math.max(ZOOM.min, Math.min(ZOOM.max, widthZoom())) * 1000) / 1000 });
         return true;
       case 'zoom_enhance':
         onnotice('Pages are always drawn at the full sharpness of the screen here');
@@ -659,6 +856,10 @@
         void setLook({ themed: !themed });
         return true;
       case 'toggle_invert_images':
+        if (!themed) {
+          onnotice('Turn on themed colours first to tint pictures');
+          return true;
+        }
         onnotice(tintImages ? 'Pictures in their own colours' : 'Pictures in the theme’s colours');
         void setLook({ tint: !tintImages });
         return true;
@@ -669,6 +870,10 @@
       case 'toggle_pdf_page_layout':
         onnotice(spread ? 'One page across' : 'Two pages across');
         prefs.update({ pdf_spread: !spread });
+        return true;
+      case 'toggle_pdf_spread_offset':
+        onnotice(spreadOffset ? 'Pages paired from the first page' : 'First page shown on its own');
+        prefs.update({ pdf_spread_offset: !spreadOffset });
         return true;
       case 'toggle_pdf_render_mode':
         onnotice(paged ? 'Continuous scrolling' : 'One page at a time');
@@ -719,6 +924,16 @@
   /** Runs a cursor command; false when the action is not one. */
   export function vimAction(name: string): boolean {
     if (!vim) return false;
+    if (
+      vim.mode === 'reading' &&
+      (name === 'toggle_normal_mode' || name === 'enter_visual_mode' || name === 'enter_visual_line_mode')
+    ) {
+      if (!needTextDom) {
+        vimActive = true;
+        flushSync();
+      }
+      vim.refresh();
+    }
     if (vim.mode !== 'reading') {
       if (name === 'go_top' || name === 'go_bottom') {
         const top = name === 'go_top';
@@ -749,6 +964,19 @@
   export function selectedText(): string | null {
     const sel = chosen();
     return sel ? textAcross(sel) || null : null;
+  }
+
+  /** The text of the paragraph before and after the selection. */
+  export function selectionContext(): { before: string; after: string } | null {
+    const sel = chosen();
+    const layer = sel ? layers.get(sel.from.page) : undefined;
+    if (!sel || !layer || sel.to.page !== sel.from.page) return null;
+    const block = blockAt(layer, sel.from);
+    const whole = textOf(block, layer);
+    const upTo = textOf({ from: block.from, to: sel.to }, layer);
+    const word = textOf(sel, layer);
+    if (!upTo.endsWith(word) || !whole.startsWith(upTo)) return null;
+    return { before: upTo.slice(0, upTo.length - word.length), after: whole.slice(upTo.length) };
   }
 
   export function clearSelection() {
@@ -837,15 +1065,22 @@
     return text;
   }
 
-  // ── Find ────────────────────────────────────────────────────
+  // ── Find (non-DOM, directly against normalized PdfLayer) ────
 
-  /** Runs the search over the pages that are loaded, keeping the place
-      among the matches where it can. */
+  /** Runs the search directly over loaded `layers` (zero DOM nodes),
+      keeping the place among matches where it can. */
   function rescan(keep = true) {
-    if (!finder) return;
+    if (!query) {
+      found = { sels: [], at: -1 };
+      return;
+    }
     const current = keep ? found.sels[found.at] : undefined;
-    finder.search(query);
-    const sels = finder.all.map((range) => selOf(range)).filter((sel): sel is Sel => sel !== null);
+    const orderedPages = [...layers.keys()].sort((a, b) => a - b);
+    const sels: Sel[] = [];
+    for (const p of orderedPages) {
+      const layer = layers.get(p);
+      if (layer) sels.push(...findInLayer(layer, query));
+    }
     const same = (a: Caret, b: Caret) => a.page === b.page && a.l === b.l && a.c === b.c;
     const at = current ? sels.findIndex((sel) => same(sel.from, current.from)) : -1;
     found = { sels, at };
@@ -864,25 +1099,24 @@
     }
   }
 
-  /** Waits until the page at the top of the view is on the page with its
-      text, which it is not for a moment after a jump. */
+  /** Waits until the page at the top of the view has its text layer loaded. */
   async function settled() {
     await tick();
     await layerOf(where().page);
-    await tick();
-    await new Promise((resolve) => requestAnimationFrame(resolve));
   }
 
   /** Finds text and goes to the first place at or after the top of the
       view, or the place nearest a given height on a page (`near`).
       Resolves to whether there is any in the document. */
   export async function find(text: string, near?: { page: number; y: number }): Promise<boolean> {
+    const seq = ++findSeq;
     query = text.trim();
     if (!query) {
       findClear();
       return false;
     }
     await settled();
+    if (seq !== findSeq) return false;
     rescan(false);
     const top = scrollEl.getBoundingClientRect().top;
     const placed = found.sels.map((sel, index) => {
@@ -906,13 +1140,14 @@
       showMatch(first);
       return true;
     }
-    return findStep(1);
+    return findStep(1, seq);
   }
 
   /** Goes to the next or previous place the text occurs, in the pages
       that are loaded or, past them, the next page that has it. */
-  export async function findStep(direction: 1 | -1): Promise<boolean> {
+  export async function findStep(direction: 1 | -1, expectedSeq?: number): Promise<boolean> {
     if (!query) return false;
+    const seq = expectedSeq ?? ++findSeq;
     const next = found.at + direction;
     if (found.at >= 0 && next >= 0 && next < found.sels.length) {
       showMatch(next);
@@ -924,10 +1159,12 @@
     }
     try {
       if (queryPages?.query !== query) {
-        queryPages = { query, pages: await api.pdfFindPages(query) };
+        const result = await api.pdfFindPages(query);
+        if (seq !== findSeq) return false;
+        queryPages = { query, pages: result };
       }
     } catch (e) {
-      onnotice(String(e), true);
+      if (seq === findSeq) onnotice(String(e), true);
       return false;
     }
     const all = queryPages.pages;
@@ -948,8 +1185,8 @@
     }
     goTo(target);
     await layerOf(target);
+    if (seq !== findSeq) return false;
     await tick();
-    await new Promise((resolve) => requestAnimationFrame(resolve));
     rescan(false);
     const onPage = found.sels
       .map((sel, index) => ({ sel, index }))
@@ -961,12 +1198,60 @@
   }
 
   export function findClear() {
+    ++findSeq;
     query = '';
-    finder?.clear();
     found = { sels: [], at: -1 };
   }
 
-  // ── The mouse ───────────────────────────────────────────────
+  // ── The mouse & hover previews ──────────────────────────────
+
+  function hidePreview(delay = 0) {
+    clearTimeout(hoverTimer);
+    clearTimeout(hideTimer);
+    if (!preview) return;
+    if (delay === 0) {
+      preview = null;
+      return;
+    }
+    hideTimer = setTimeout(() => {
+      if (!overCard) preview = null;
+    }, delay);
+  }
+
+  function schedulePreview(clientX: number, clientY: number) {
+    clearTimeout(hoverTimer);
+    hoverTimer = setTimeout(() => {
+      const spot = spotAt(clientX, clientY);
+      if (!spot) {
+        hidePreview(140);
+        return;
+      }
+      const layer = layers.get(spot.page);
+      const link = layer?.links.find(
+        (l) => spot.x >= l.x0 && spot.x <= l.x1 && spot.y >= l.y0 && spot.y <= l.y1,
+      );
+      if (link?.url) {
+        const box = clientBox(spot.page, [link.x0, link.y0, link.x1, link.y1]);
+        if (box) {
+          clearTimeout(hideTimer);
+          preview = { around: box, content: { kind: 'web', url: link.url } };
+          return;
+        }
+      }
+      const note = (annotationsByPage.get(spot.page) ?? []).find((item) =>
+        item.rects?.some((r) => spot.x >= r[0] && spot.x <= r[2] && spot.y >= r[1] && spot.y <= r[3]),
+      );
+      if (note && note.rects?.[0]) {
+        const box = clientBox(spot.page, note.rects[0]);
+        if (box) {
+          clearTimeout(hideTimer);
+          preview = { around: box, content: { kind: 'note', annotation: note } };
+          return;
+        }
+      }
+      hidePreview(160);
+    }, 220);
+  }
 
   function follow(layer: PdfLayer, x: number, y: number): boolean {
     const link = layer.links.find((l) => x >= l.x0 && x <= l.x1 && y >= l.y0 && y <= l.y1);
@@ -975,12 +1260,13 @@
       onexternal(link.url);
     } else if (link.page !== undefined) {
       onleave();
-      goTo(link.page);
+      goTo(link.page, link.y ?? 0);
     }
     return true;
   }
 
   function onpointerdown(event: PointerEvent) {
+    hidePreview();
     if (event.button !== 0) return;
     press = { at: caretAt(event.clientX, event.clientY), x: event.clientX, y: event.clientY, moved: false };
     // A press that did not come from a real pointer has none to capture.
@@ -999,6 +1285,7 @@
         (l) => spot.x >= l.x0 && spot.x <= l.x1 && spot.y >= l.y0 && spot.y <= l.y1,
       );
       scrollEl.style.cursor = over ? 'pointer' : '';
+      schedulePreview(event.clientX, event.clientY);
       return;
     }
     if (!press.moved && Math.hypot(event.clientX - press.x, event.clientY - press.y) < 4) return;
@@ -1042,8 +1329,7 @@
   function overlays(page: number) {
     const layer = layers.get(page);
     const out: { box: Box; kind: string; color?: string }[] = [];
-    for (const item of annotations) {
-      if (item.chapter !== page) continue;
+    for (const item of annotationsByPage.get(page) ?? []) {
       for (const box of item.rects ?? []) {
         out.push({ box, kind: item.color ? 'mark' : 'note', color: item.color ?? undefined });
       }
@@ -1058,15 +1344,13 @@
 
   function signs(page: number) {
     const layer = layers.get(page);
-    const letters = marks
-      .filter((mark) => mark.page === page)
-      .map((mark) => ({
-        text: mark.letter,
-        top: (mark.line !== null ? layer?.lines[mark.line]?.y0 : undefined) ?? 0.01,
-        note: false,
-      }));
-    const notes = annotations
-      .filter((item) => item.chapter === page && item.color === null && item.rects?.[0])
+    const letters = (marksByPage.get(page) ?? []).map((mark) => ({
+      text: mark.letter,
+      top: (mark.line !== null ? layer?.lines[mark.line]?.y0 : undefined) ?? 0.01,
+      note: false,
+    }));
+    const notes = (annotationsByPage.get(page) ?? [])
+      .filter((item) => (item.color === null || item.text.trim().length > 0) && item.rects?.[0])
       .map((item) => ({ text: '', top: item.rects![0]![1], note: true }));
     return [...letters, ...notes];
   }
@@ -1080,7 +1364,8 @@
   onscroll={report}
   {onpointerdown}
   {onpointermove}
-  {onpointerup}
+  onpointerup={onpointerup}
+  onpointerleave={() => hidePreview(160)}
   onpointercancel={() => (press = null)}
 >
   <div
@@ -1130,10 +1415,28 @@
         {#each signs(placed.index) as sign}
           <span class="sign" class:note={sign.note} style:top="{sign.top * 100}%">{sign.text}</span>
         {/each}
-        <div class="text" use:textLayer={layers.get(placed.index)}></div>
+        <div class="text" use:textLayer={needTextDom ? layers.get(placed.index) : undefined}></div>
       </div>
     {/each}
   </div>
+  {#if preview}
+    <Preview
+      around={preview.around}
+      content={preview.content}
+      onenter={() => {
+        overCard = true;
+        clearTimeout(hideTimer);
+      }}
+      onleave={() => {
+        overCard = false;
+        hidePreview(160);
+      }}
+      onfollow={() => {
+        if (preview?.content.kind === 'web') onexternal(preview.content.url);
+        hidePreview();
+      }}
+    />
+  {/if}
 </div>
 
 <style>

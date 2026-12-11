@@ -7,8 +7,10 @@ export type Lookup = { kind: 'found'; action: string } | { kind: 'prefix' } | { 
 /** The core's keymap, including the user's keybindings.toml overrides. */
 export class Keymap {
   private contexts = new Map<string, TrieNode>();
+  private dump: Record<string, Binding[]>;
 
-  constructor(private dump: Record<string, Binding[]>) {
+  constructor(dump: Record<string, Binding[]>) {
+    this.dump = dump;
     for (const [context, bindings] of Object.entries(dump)) {
       const root: TrieNode = { next: new Map() };
       for (const { keys, action } of bindings) {
@@ -115,8 +117,11 @@ export function keyToken(event: KeyboardEvent): string | null {
 export class KeySequence {
   private pending: string[] = [];
   private timer: ReturnType<typeof setTimeout> | undefined;
+  private onChange: (keys: string[]) => void;
 
-  constructor(private onChange: (keys: string[]) => void) {}
+  constructor(onChange: (keys: string[]) => void) {
+    this.onChange = onChange;
+  }
 
   get keys(): string[] {
     return this.pending;

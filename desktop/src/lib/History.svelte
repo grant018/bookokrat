@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick, type Snippet } from 'svelte';
   import { api, type HistoryEntry } from './api';
+  import { parentTail } from './paths';
 
   let {
     currentBook,
@@ -49,15 +50,17 @@
   function when(stamp: string): string {
     const date = new Date(stamp);
     if (Number.isNaN(date.getTime())) return '';
-    const days = Math.floor((Date.now() - date.getTime()) / 86_400_000);
-    if (days < 1 && date.getDate() === new Date().getDate()) return `Today, ${time.format(date)}`;
-    if (days < 2) return `Yesterday, ${time.format(date)}`;
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const startOfDate = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+    const calendarDays = Math.round((startOfToday - startOfDate) / 86_400_000);
+    if (calendarDays === 0) return `Today, ${time.format(date)}`;
+    if (calendarDays === 1) return `Yesterday, ${time.format(date)}`;
     return day.format(date);
   }
 
   function folder(path: string): string {
-    const parts = path.split('/');
-    return parts.slice(Math.max(0, parts.length - 3), -1).join('/');
+    return parentTail(path, 2);
   }
 
   function move(delta: number) {
@@ -126,7 +129,7 @@
 </script>
 
 <section class="history" aria-label="Reading history">
-  <header>
+  <header data-tauri-drag-region>
     <button class="back" aria-label="Close reading history" onclick={onclose}>
       <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 4L5.5 8l4 4"></path></svg>
     </button>

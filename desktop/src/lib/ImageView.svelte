@@ -127,6 +127,13 @@
     overflow: hidden;
     background: color-mix(in srgb, var(--chrome) 94%, transparent);
     cursor: zoom-out;
+    animation: fade-in 130ms ease-out;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .frame {
+      animation: none;
+    }
   }
 
   img {

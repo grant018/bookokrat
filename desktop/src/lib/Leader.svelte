@@ -24,7 +24,7 @@
   };
   const GROUPS = ['Go', 'Text', 'View', 'PDF', 'Other'];
   /** Commands that do nothing for the kind of book that is open. */
-  const BOOK_ONLY = ['toggle_justify_text', 'copy_toc_item'];
+  const BOOK_ONLY = ['toggle_justify_text'];
 </script>
 
 <script lang="ts">
@@ -124,6 +124,13 @@
     border-radius: 12px;
     background: var(--raised);
     box-shadow: 0 0 0 1px var(--line);
+    animation: rise-in 120ms ease-out;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .leader {
+      animation: none;
+    }
   }
 
   .head {

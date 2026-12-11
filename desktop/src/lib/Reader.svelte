@@ -77,7 +77,7 @@
     });
     finder = new Finder(proseEl);
     return () => {
-      scroller.stop();
+      scroller.destroy();
       vim?.destroy();
       vim = undefined;
       finder?.clear();
@@ -198,6 +198,7 @@
     const last = proseEl.lastElementChild;
     grown = { chapter, runs: [...runs, { start: end, nodes: chapter.blocks.slice(end, upto) }] };
     flushSync();
+    finder?.invalidate();
     vim?.grew(last?.nextElementSibling ?? null);
     if (whole) settle();
     return true;
@@ -215,6 +216,7 @@
     const was = topOf(below as HTMLElement);
     grown = { chapter, runs: [{ start: upfrom, nodes: chapter.blocks.slice(upfrom, start) }, ...runs] };
     flushSync();
+    finder?.invalidate();
     vim?.grew(proseEl.firstElementChild, true);
     const room = above - (topOf(below as HTMLElement) - was);
     // More came than room was kept for: more is made, by whole pixels as
@@ -264,6 +266,7 @@
   function startAt(node: number) {
     grown = { chapter, runs: [{ start: node, nodes: chapter.blocks.slice(node, node + FIRST_BLOCKS) }] };
     flushSync();
+    finder?.invalidate();
     if (cursorChapter === chapter && cursorRaw === raw) {
       vim?.reset();
       finder?.clear();
@@ -421,6 +424,7 @@
     cursorChapter = chapter;
     cursorRaw = raw;
     vim?.reset();
+    finder?.invalidate();
     finder?.clear();
   }
 
@@ -436,7 +440,7 @@
     void chapter;
     void landed;
     const drawn = annotations.filter((item) => item.drawable);
-    const notes = annotations.filter((item) => item.color === null);
+    const notes = annotations.filter((item) => item.color === null || item.text.trim().length > 0);
     const letters = marks;
     void tick().then(() => {
       if (!proseEl) return;
@@ -861,6 +865,29 @@
     return selection.toString();
   }
 
+  /** The text of the paragraph before and after the selection. */
+  export function selectionContext(): { before: string; after: string } | null {
+    let range = vim?.selectionRange() ?? null;
+    if (!range) {
+      const selection = getSelection();
+      if (!selection || selection.isCollapsed || !proseEl.contains(selection.anchorNode)) return null;
+      range = selection.getRangeAt(0);
+    }
+    const start = range.startContainer;
+    const element = start instanceof Element ? start : start.parentElement;
+    const block =
+      element?.closest('p, li, dt, dd, td, th, pre, figcaption, h1, h2, h3, h4, h5, h6') ??
+      element?.closest('[data-node]');
+    if (!block || !proseEl.contains(block)) return null;
+    const head = document.createRange();
+    head.selectNodeContents(block);
+    head.setEnd(range.startContainer, range.startOffset);
+    const tail = document.createRange();
+    tail.selectNodeContents(block);
+    tail.setStart(range.endContainer, range.endOffset);
+    return { before: head.toString(), after: tail.toString() };
+  }
+
   /** Selects the word at a point in the window, as a right click on bare
       text does elsewhere, and returns it; null where there is no word. */
   export function selectWordAt(x: number, y: number): string | null {
@@ -916,7 +943,7 @@
     } else if (kind === 'anchor' && anchor) {
       onlink({ kind, anchor });
     } else if (kind === 'external') {
-      onlink({ kind, url: link.getAttribute('href') ?? '' });
+      onlink({ kind, url: link.dataset.url ?? link.getAttribute('href') ?? '' });
     }
   }
 
@@ -925,7 +952,7 @@
     const link = target.closest('a');
     if (link) {
       event.preventDefault();
-      followLink(link);
+      if (getSelection()?.isCollapsed) followLink(link);
     } else if (target instanceof HTMLImageElement && getSelection()?.isCollapsed) {
       onimage(target.currentSrc || target.src, target.alt);
     } else if (getSelection()?.isCollapsed) {
@@ -994,6 +1021,7 @@
         link.getBoundingClientRect();
       return { key: link, around };
     }
+    if (annotations.length === 0) return null;
     const at = sliceAt(proseEl, x, y);
     const note = at ? annotationOver(annotations, [at.slice]) : undefined;
     return at && note ? { key: note, around: at.box } : null;

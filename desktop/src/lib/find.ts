@@ -28,8 +28,8 @@ function fold(text: string): string {
   return out;
 }
 
-/** A block's text as it reads, and where each of its characters came from. */
-type Stretch = { text: string; nodes: Text[]; offsets: number[] };
+/** A block's text as it reads, its folded search form, and where each character came from. */
+type Stretch = { text: string; hay: string; nodes: Text[]; offsets: number[] };
 
 function stretches(root: HTMLElement): Stretch[] {
   const out: Stretch[] = [];
@@ -50,7 +50,7 @@ function stretches(root: HTMLElement): Stretch[] {
       const el = node.parentElement?.closest(LEAF) ?? node.parentElement;
       if (el !== block) {
         block = el;
-        current = { text: '', nodes: [], offsets: [] };
+        current = { text: '', hay: '', nodes: [], offsets: [] };
         out.push(current);
         spaced = true;
       }
@@ -71,18 +71,25 @@ function stretches(root: HTMLElement): Stretch[] {
       space(last, last.length);
     }
   }
+  for (const stretch of out) stretch.hay = fold(stretch.text);
   return out;
 }
 
 export class Finder {
   private ranges: Range[] = [];
   private at = -1;
+  private cached: Stretch[] | null = null;
 
   /** `painted` is false where the caller draws the matches itself. */
   constructor(
     private root: HTMLElement,
     private painted = true,
   ) {}
+
+  /** Drops the cached DOM text index after blocks are added, removed, or replaced. */
+  invalidate() {
+    this.cached = null;
+  }
 
   /** Every match, in reading order. */
   get all(): Range[] {
@@ -116,8 +123,11 @@ export class Finder {
     this.at = -1;
     const needle = fold(query.trim().replace(/\s+/g, ' '));
     if (needle) {
-      for (const stretch of stretches((within as HTMLElement | null) ?? this.root)) {
-        const hay = fold(stretch.text);
+      const list = within
+        ? stretches(within as HTMLElement)
+        : (this.cached ??= stretches(this.root));
+      for (const stretch of list) {
+        const hay = stretch.hay;
         for (let from = hay.indexOf(needle); from >= 0; from = hay.indexOf(needle, from + needle.length)) {
           const to = from + needle.length - 1;
           const range = document.createRange();

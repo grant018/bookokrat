@@ -19,7 +19,7 @@ pub struct Entry {
     pub last_read: String,
     /// False for a book that has since been moved or deleted.
     pub exists: bool,
-    /// Whether the book is in the library on screen.
+    /// Whether the book is on the reader's shelf.
     pub here: bool,
     /// The bookmarks file the entry came from and its key there, to forget it by.
     pub source: String,
@@ -64,10 +64,15 @@ fn library_folder(data_dir: &Path, books: &serde_json::Map<String, Value>) -> Op
         .map(Path::to_path_buf)
 }
 
-pub fn list(library_dir: &Path) -> Vec<Entry> {
-    let own = library::resolve_library_paths(library_dir)
-        .map(|paths| paths.bookmarks_file)
-        .ok();
+pub fn list(shelf: &crate::shelf::Library) -> Vec<Entry> {
+    // The folders on the shelf name the libraries the terminal app keeps
+    // for them, which is where it files books by a relative name.
+    let known: HashMap<String, PathBuf> = shelf
+        .folders()
+        .into_iter()
+        .map(PathBuf::from)
+        .map(|folder| (library::library_slug(&folder), folder))
+        .collect();
     let mut latest: HashMap<String, Entry> = HashMap::new();
     for (file, data_dir) in bookmark_files() {
         let books = fs::read_to_string(&file)
@@ -83,12 +88,10 @@ pub fn list(library_dir: &Path) -> Vec<Entry> {
         let Some(books) = books.get("books").and_then(Value::as_object) else {
             continue;
         };
-        let here = own.as_deref() == Some(file.as_path());
-        let folder = if here {
-            Some(library_dir.to_path_buf())
-        } else {
-            library_folder(&data_dir, books)
-        };
+        let folder = data_dir
+            .file_name()
+            .and_then(|slug| known.get(&*slug.to_string_lossy()).cloned())
+            .or_else(|| library_folder(&data_dir, books));
         for (key, mark) in books {
             let Some(last_read) = mark.get("last_read").and_then(Value::as_str) else {
                 continue;
@@ -118,8 +121,8 @@ pub fn list(library_dir: &Path) -> Vec<Entry> {
                         .and_then(Value::as_f64)
                         .map(|p| p as f32),
                     last_read: last_read.to_string(),
-                    exists: Path::new(&path).is_absolute() && Path::new(&path).is_file(),
-                    here,
+                    exists: Path::new(&path).is_absolute() && crate::shelf::is_book(Path::new(&path)),
+                    here: shelf.holds(&path),
                     source: file.to_string_lossy().into_owned(),
                     key: key.clone(),
                     path,
@@ -132,15 +135,39 @@ pub fn list(library_dir: &Path) -> Vec<Entry> {
     entries
 }
 
-/// Removes a book's bookmark, and with it its place and its own marks.
+/// Removes a book's bookmark across every library file that holds it, so a
+/// forgotten book does not reappear from a second library's `bookmarks.json`.
 pub fn forget(source: &str, key: &str) -> Result<(), String> {
     let file = Path::new(source);
-    let known = bookmark_files().iter().any(|(known, _)| known == file);
+    let known_files = bookmark_files();
+    let known = known_files.iter().any(|(known, _)| known == file);
     if !known {
         return Err(format!("{source} is not a bookmarks file"));
     }
+    let mut target_abs: Option<String> = None;
     crate::place::change_bookmarks(file, |books| match books.remove(key) {
-        Some(_) => Ok(()),
+        Some(entry) => {
+            target_abs = entry
+                .get("absolute_path")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| Path::new(key).is_absolute().then(|| key.to_string()));
+            Ok(())
+        }
         None => Err(format!("{key} has no bookmark in {file:?}")),
-    })
+    })?;
+    if let Some(abs) = target_abs {
+        for (other, _) in known_files {
+            if other == file {
+                continue;
+            }
+            let _ = crate::place::change_bookmarks(&other, |books| {
+                books.retain(|k, v| {
+                    k != &abs && v.get("absolute_path").and_then(Value::as_str) != Some(abs.as_str())
+                });
+                Ok(())
+            });
+        }
+    }
+    Ok(())
 }

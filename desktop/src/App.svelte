@@ -1,5 +1,7 @@
 <script lang="ts">
   import { listen } from '@tauri-apps/api/event';
+  import { getCurrentWebview } from '@tauri-apps/api/webview';
+  import { getCurrentWindow } from '@tauri-apps/api/window';
   import { tick } from 'svelte';
   import {
     api,
@@ -9,16 +11,19 @@
     type BookSummary,
     type Chapter,
     type HighlightColor,
-    type Inline,
+    type LibraryAddition,
+    type LibraryContents,
     type LookupTarget,
     type Mark,
-    type Node,
     type PdfSpot,
     type SearchHit,
     type Slice,
     type TocEntry,
   } from './lib/api';
   import Appearance from './lib/Appearance.svelte';
+  import { countWords } from './lib/ast';
+  import { ChapterCache } from './lib/chapter_cache';
+  import type { DocumentController } from './lib/document';
   import Help from './lib/Help.svelte';
   import History from './lib/History.svelte';
   import ImageView from './lib/ImageView.svelte';
@@ -30,16 +35,17 @@
   import Lookup from './lib/Lookup.svelte';
   import Menu, { type MenuItem } from './lib/Menu.svelte';
   import Notes from './lib/Notes.svelte';
+  import { fileName, isInsideFolder } from './lib/paths';
   import type { Box } from './lib/pdftext';
   import PdfView, { type PdfInfo } from './lib/PdfView.svelte';
-  import { measureScrolling } from './lib/perf';
   import { NAV_WIDTH, prefs } from './lib/prefs.svelte';
-  import { runScript, type ScriptStep } from './lib/script';
+  import type { ScriptStep } from './lib/script';
   import Reader from './lib/Reader.svelte';
   import Search from './lib/Search.svelte';
   import Sidebar from './lib/Sidebar.svelte';
   import Stats from './lib/Stats.svelte';
   import { pageColors } from './lib/themes';
+  import { Toasts } from './lib/toasts.svelte';
   import type { LinkTarget } from './lib/types';
   import type { VimMode } from './lib/vim';
 
@@ -86,6 +92,7 @@
     chapter: number;
     slices: Slice[];
     rects?: Box[];
+    color?: HighlightColor | null;
     quote: string;
     text: string;
   };
@@ -95,12 +102,21 @@
   type Prompt = { kind: 'find' | 'books' | 'contents' | 'page'; value: string };
 
   let keymap = $state.raw<Keymap>();
-  let libraryDir = $state('');
+  let folders = $state<string[]>([]);
   let books = $state<BookSummary[]>([]);
-  /** When each book was last read, for a library ordered by that. */
+  /** Whether files are being dragged over the window. */
+  let dropping = $state(false);
+  /** When each book was last read, and its progress (0..1), for the library. */
   let recency = $state.raw(new Map<string, string>());
+  let bookProgress = $state.raw(new Map<string, number>());
   let book = $state<BookMeta | null>(null);
   let chapter = $state.raw<Chapter | null>(null);
+  /** Error message when the active chapter failed to load, for retry UI. */
+  let chapterError = $state<{ index: number; text: string } | null>(null);
+  /** Monotonic sequence counters guarding async book/chapter/find races. */
+  let openSeq = 0;
+  let chapterSeq = 0;
+  let findSeq = 0;
   /** The chapter's HTML as the book has it, while that is shown instead. */
   let raw = $state<string | null>(null);
   let pdfInfo = $state<PdfInfo | null>(null);
@@ -117,7 +133,7 @@
   let scrollTop = $state(0);
   let shelf = $state<{ book: BookSummary; details: BookDetails | null } | null>(null);
   let pending = $state<string[]>([]);
-  let message = $state<{ text: string; error: boolean } | null>(null);
+  const toasts = new Toasts();
   let prompt = $state<Prompt | null>(null);
   /** What `/` is looking for in the text, and how many places have it
       (not counted in a PDF, where only nearby pages are read). */
@@ -136,7 +152,11 @@
   let searchPanel = $state<ReturnType<typeof Search>>();
   let vimMode = $state<VimMode>('reading');
   let vimPending = $state('');
-  let lookup = $state<{ query: string; targets: LookupTarget[] } | null>(null);
+  let lookup = $state<{
+    query: string;
+    targets: LookupTarget[];
+    context: { before: string; after: string } | null;
+  } | null>(null);
   /** The whole-book search panel, when open, and the search it starts from. */
   let search = $state<{ initial: { query: string; hits: SearchHit[] } | null } | null>(null);
   let annotations = $state<Annotation[]>([]);
@@ -148,7 +168,6 @@
   /** Set after `m` or a backtick, while the letter of the bookmark is awaited. */
   let pendingMark = $state<'set' | 'goto' | null>(null);
 
-  let messageTimer: ReturnType<typeof setTimeout> | undefined;
   let placeTimer: ReturnType<typeof setTimeout> | undefined;
   let findTimer: ReturnType<typeof setTimeout> | undefined;
   /** False while a book is being opened: until its saved place is back on
@@ -174,7 +193,7 @@
     }));
   });
 
-  let sidebarShown = $derived(sidebarOpen && !zen && !lookup && !notes && !search);
+  let sidebarShown = $derived(sidebarOpen && !zen && !notes && !search);
 
   /** The chapter on screen, or the page of a PDF. */
   let current = $derived(book?.pdf ? (pdfInfo?.page ?? null) : (chapter?.index ?? null));
@@ -239,59 +258,16 @@
   let chapterWords = $derived(chapter ? countWords(chapter.blocks) : 0);
   let minutesLeft = $derived(Math.ceil((chapterWords * (1 - progress)) / WORDS_PER_MINUTE));
 
-  function inlineWords(items: Inline[]): number {
-    let n = 0;
-    for (const item of items) {
-      if (item.t === 'text') n += item.s.split(/\s+/).filter(Boolean).length;
-      else if (item.t === 'link') n += inlineWords(item.children);
-    }
-    return n;
+  function flash(text: string, error = false, undo?: () => Promise<void>) {
+    toasts.show(text, error, undo);
   }
 
-  function countWords(nodes: Node[]): number {
-    let n = 0;
-    for (const node of nodes) {
-      switch (node.t) {
-        case 'h':
-        case 'p':
-          n += inlineWords(node.text);
-          break;
-        case 'code':
-          n += node.code.split(/\s+/).filter(Boolean).length;
-          break;
-        case 'quote':
-        case 'epub':
-          n += countWords(node.blocks);
-          break;
-        case 'list':
-          for (const item of node.items) n += countWords(item.blocks);
-          break;
-        case 'dl':
-          for (const item of node.items) {
-            n += inlineWords(item.term);
-            for (const def of item.defs) n += countWords(def);
-          }
-          break;
-        case 'table':
-          for (const row of [...(node.header ? [node.header] : []), ...node.rows]) {
-            for (const cell of row) {
-              n += cell.text ? inlineWords(cell.text) : countWords(cell.blocks ?? []);
-            }
-          }
-          break;
-      }
-    }
-    return n;
-  }
-
-  function flash(text: string, error = false) {
-    message = { text, error };
-    clearTimeout(messageTimer);
-    messageTimer = setTimeout(() => (message = null), 4000);
+  async function runUndo() {
+    await toasts.runUndo();
   }
 
   /** The text on screen, whichever kind of book it is. */
-  function doc() {
+  function doc(): DocumentController | undefined {
     return book?.pdf ? pdfView : reader;
   }
 
@@ -309,32 +285,45 @@
     if (location) jumps.push(location);
   }
 
-  /** Puts another chapter on screen. What belonged to the old one (its
-      raw view, what was being looked for in it) goes with it. */
-  /** Chapters read to preview where a link leads, kept while the book is open. */
-  let previewChapters = new Map<number, Promise<Chapter>>();
-  const PREVIEW_CHAPTERS_KEPT = 8;
+  /** Chapters kept in an LRU cache while the book is open, shared between
+      link previews, chapter turns, and jump history. */
+  const chapterCache = new ChapterCache(8);
 
   function chapterFor(index: number): Promise<Chapter> {
     if (chapter?.index === index) return Promise.resolve(chapter);
-    let kept = previewChapters.get(index);
-    if (!kept) {
-      kept = api.loadChapter(index);
-      kept.catch(() => previewChapters.delete(index));
-      previewChapters.set(index, kept);
-      const oldest = previewChapters.keys().next().value;
-      if (previewChapters.size > PREVIEW_CHAPTERS_KEPT && oldest !== undefined) {
-        previewChapters.delete(oldest);
-      }
-    }
-    return kept;
+    return chapterCache.getOrLoad(index, (i) => api.loadChapter(i));
   }
 
+  /** Puts another chapter on screen. What belonged to the old one (its
+      raw view, what was being looked for in it) goes with it, and the next
+      chapter is warmed in the background. */
   async function load(index: number) {
-    chapter = await api.loadChapter(index);
-    raw = null;
-    found = null;
-    await tick();
+    const seq = ++chapterSeq;
+    const activeBook = book?.path;
+    chapterError = null;
+    try {
+      const loaded = await chapterFor(index);
+      if (seq !== chapterSeq || book?.path !== activeBook) return;
+      chapter = loaded;
+      raw = null;
+      found = null;
+      await tick();
+      if (
+        seq === chapterSeq &&
+        book &&
+        book.path === activeBook &&
+        !book.pdf &&
+        index + 1 < book.chapter_count &&
+        !chapterCache.has(index + 1)
+      ) {
+        void chapterFor(index + 1).catch(() => {});
+      }
+    } catch (e) {
+      if (seq === chapterSeq && book?.path === activeBook) {
+        chapterError = { index, text: String(e) };
+      }
+      throw e;
+    }
   }
 
   async function jumpTo(location: JumpLocation | null) {
@@ -409,16 +398,21 @@
   }
 
   async function openBook(path: string) {
+    const seq = ++openSeq;
     try {
       await flushPlace();
+      if (seq !== openSeq) return;
       placeSettled = false;
+      chapterError = null;
       const { paper, ink } = pageColors(prefs.theme);
       const opened = await api.openBook(path, paper, ink);
+      if (seq !== openSeq) return;
       book = opened;
-      previewChapters = new Map();
+      chapterCache.clear();
       currentNode = null;
       pdfInfo = null;
-      await loadNotes();
+      annotations = [];
+      marks = [];
       jumps.clear();
       chapter = null;
       raw = null;
@@ -438,6 +432,7 @@
       } else if (place) {
         const location = { ...place, scrollTop: 0, layout: '', cursor: null };
         await jumpTo(location);
+        if (seq !== openSeq) return;
         // Text set before its typeface has loaded moves when the face
         // arrives; if the reader has not scrolled by then, the place is put back.
         const at = () => (reader ? reader.position().scrollTop - reader.carriedDown() : undefined);
@@ -451,13 +446,19 @@
       } else {
         await showChapter(0);
       }
+      if (seq !== openSeq) return;
+      // Load notes and marks after the opening chapter is on screen so they
+      // never contend with `load_chapter` on `state.book()`.
+      void loadNotes();
     } catch (e) {
-      flash(String(e), true);
+      if (seq === openSeq) flash(String(e), true);
     } finally {
-      placeSettled = true;
-      // Opening a book counts as reading it: this also files a new book in
-      // the bookmarks the terminal app shares.
-      if (book) savePlaceSoon();
+      if (seq === openSeq) {
+        placeSettled = true;
+        // Opening a book counts as reading it: this also files a new book in
+        // the bookmarks the terminal app shares.
+        if (book) savePlaceSoon();
+      }
     }
   }
 
@@ -475,9 +476,149 @@
     try {
       const entries = await api.readingHistory();
       recency = new Map(entries.map((entry) => [entry.path, entry.last_read]));
+      bookProgress = new Map(
+        entries.flatMap((entry) => (entry.progress !== null ? [[entry.path, entry.progress]] : [])),
+      );
     } catch (e) {
       flash(String(e), true);
     }
+  }
+
+  function showShelf(contents: LibraryContents) {
+    books = contents.books;
+    folders = contents.folders;
+  }
+
+  async function refreshLibrary() {
+    try {
+      showShelf(await api.library());
+    } catch (e) {
+      flash(String(e), true);
+    }
+  }
+
+  function counted(n: number, one: string, many: string): string {
+    return `${n} ${n === 1 ? one : many}`;
+  }
+
+  function inFolder(path: string, folder: string): boolean {
+    return isInsideFolder(path, folder);
+  }
+
+  function additionMessage(added: LibraryAddition): string {
+    const found = counted(added.books, 'book', 'books');
+    let text = '';
+    if (added.folders.length === 1) {
+      const name = fileName(added.folders[0]!);
+      text = added.books > 0 ? `Added ${name}, with ${found}` : `Added ${name}; no new books in it`;
+    } else if (added.folders.length > 1) {
+      text = `Added ${added.folders.length} folders, with ${found}`;
+    } else if (added.books > 0) {
+      text = `Added ${found}`;
+    } else if (added.skipped.length === 0) {
+      text = 'Those are in the library already';
+    }
+    if (added.skipped.length > 0) {
+      const skipped =
+        added.skipped.length === 1
+          ? `${fileName(added.skipped[0]!)} is not a folder or a book the reader opens`
+          : `${added.skipped.length} of those are not folders or books the reader opens`;
+      text = text ? `${text}. ${skipped}` : skipped;
+    }
+    return text;
+  }
+
+  /** Shows the shelf after an addition, with the first new book under the cursor. */
+  async function shelve(added: LibraryAddition) {
+    const before = new Set(books.map((b) => b.path));
+    showShelf(added.library);
+    if (view !== 'library') enterLibrary();
+    await tick();
+    const fresh = shelfBooks.find((b) => !before.has(b.path));
+    if (fresh) library?.choose(fresh.path);
+    flash(additionMessage(added), added.books === 0 && added.skipped.length > 0);
+  }
+
+  async function chooseForLibrary(folders: boolean) {
+    try {
+      const added = await api.chooseForLibrary(folders);
+      if (added) await shelve(added);
+    } catch (e) {
+      flash(String(e), true);
+    }
+  }
+
+  async function addToLibrary(paths: string[]) {
+    try {
+      await shelve(await api.addToLibrary(paths));
+    } catch (e) {
+      flash(String(e), true);
+    }
+  }
+
+  /** Puts a book opened from outside the reader on the shelf, without
+      leaving it for the library. */
+  function shelveQuietly(path: string) {
+    api
+      .addToLibrary([path])
+      .then((added) => showShelf(added.library))
+      .catch((e) => flash(String(e), true));
+  }
+
+  async function removeBook(picked: BookSummary) {
+    const name = library?.nameOf(picked) ?? picked.title;
+    try {
+      showShelf(await api.removeFromLibrary(picked.path));
+      flash(`Removed “${name}” from the library; the file is still on disk`, false, async () => {
+        const restored = await api.addToLibrary([picked.path]);
+        showShelf(restored.library);
+        flash(`Restored “${name}” to the library`);
+      });
+    } catch (e) {
+      flash(String(e), true);
+    }
+  }
+
+  async function removeFolder(folder: string) {
+    const before = books.length;
+    try {
+      showShelf(await api.removeLibraryFolder(folder));
+      const gone = before - books.length;
+      const with_ = gone > 0 ? `, with ${counted(gone, 'book', 'books')}` : '';
+      flash(
+        `Removed ${fileName(folder)} from the library${with_}; its files are still on disk`,
+        false,
+        async () => {
+          const restored = await api.addToLibrary([folder]);
+          showShelf(restored.library);
+          flash(`Restored ${fileName(folder)} to the library`);
+        },
+      );
+    } catch (e) {
+      flash(String(e), true);
+    }
+  }
+
+  /** The ways to add books, and the folders that can be taken off the shelf. */
+  function addMenu(at: { x: number; y: number }) {
+    releaseScroll();
+    const items: MenuItem[] = [
+      { label: 'Add a folder…', run: () => void chooseForLibrary(true) },
+      { label: 'Add books…', run: () => void chooseForLibrary(false) },
+    ];
+    if (folders.length > 0) {
+      items.push(
+        'separator',
+        ...folders.map((folder) => ({ label: `Remove ${folder}`, run: () => void removeFolder(folder) })),
+      );
+    }
+    menu = { ...at, items };
+  }
+
+  /** Files dragged over the window, from the system or a replay script. */
+  function filesDragged(kind: 'enter' | 'over' | 'leave' | 'drop', paths: string[] = []) {
+    dropping = kind === 'enter' || kind === 'over';
+    if (kind === 'drop' && paths.length > 0) void addToLibrary(paths);
   }
 
   function titleOf(index: number): string {
@@ -504,8 +645,19 @@
     restore?.();
   }
 
+  // The look-up card floats over the page, so opening or closing it moves
+  // nothing and leaves any panel beside the text in place.
+  function closeLookup() {
+    lookup = null;
+    focus = notes ? 'notes' : search ? 'search' : 'content';
+  }
+
   async function closePanel() {
-    if (!lookup && !notes && !search) return;
+    if (lookup) {
+      closeLookup();
+      return;
+    }
+    if (!notes && !search) return;
     const restore = doc()?.pin();
     lookup = null;
     notes = null;
@@ -531,11 +683,8 @@
     if (!book) return;
     const existing = doc()?.annotationAt();
     try {
-      if (existing?.color) {
+      if (existing) {
         annotations = await api.editAnnotation(existing.id, { color });
-      } else if (existing) {
-        flash('That passage has a note. Remove the note to highlight it.');
-        return;
       } else if (book.pdf) {
         const pick = pdfView?.picked();
         if (!pick) {
@@ -574,17 +723,24 @@
     const existing = doc()?.annotationAt();
     const box = doc()?.selectionBox();
     const pick = book?.pdf ? pdfView?.picked() : reader?.picked();
-    if (!box || (!existing?.color && !pick)) {
+    if (!box || (!existing && !pick)) {
       flash('Select some text first, then highlight it');
       return;
     }
     const items: MenuItem[] = [swatches(existing?.color ? 'Colour' : 'Highlight')];
-    if (existing?.color) {
-      items.push({
-        label: 'Remove highlight',
-        keys: keysOf('content', 'delete_comment'),
-        run: () => void removeAnnotation(existing),
-      });
+    if (existing) {
+      items.push(
+        {
+          label: existing.text ? 'Edit note' : 'Add note',
+          keys: keysOf('content', 'add_comment'),
+          run: () => void editNote(existing),
+        },
+        {
+          label: existing.color ? 'Remove highlight' : 'Remove note',
+          keys: keysOf('content', 'delete_comment'),
+          run: () => void removeAnnotation(existing),
+        },
+      );
     }
     menu = { x: box.left, y: box.bottom + 6, items };
   }
@@ -592,10 +748,6 @@
   async function addNote() {
     if (!book) return;
     const existing = doc()?.annotationAt();
-    if (existing?.color) {
-      flash('That passage is highlighted. Remove the highlight to write a note there.');
-      return;
-    }
     if (existing) {
       await editNote(existing);
       return;
@@ -603,12 +755,12 @@
     let draft: Draft | null = null;
     if (book.pdf) {
       const pick = pdfView?.picked();
-      if (pick) draft = { id: null, chapter: pick.page, slices: [], rects: pick.rects, quote: pick.quote, text: '' };
+      if (pick) draft = { id: null, chapter: pick.page, slices: [], rects: pick.rects, color: null, quote: pick.quote, text: '' };
     } else {
       const pick = reader?.picked();
       const first = pick?.pieces[0];
       if (pick && first && chapter) {
-        draft = { id: null, chapter: chapter.index, slices: first.slices, quote: first.quote ?? '', text: '' };
+        draft = { id: null, chapter: chapter.index, slices: first.slices, color: null, quote: first.quote ?? '', text: '' };
         // A note belongs to one of the book's files, unlike a highlight,
         // which is made once for each file the selection runs through.
         if (pick.pieces.length > 1) {
@@ -628,14 +780,15 @@
     await openNotes(draft, notes === null);
   }
 
-  /** Keeps what was written: an emptied note is removed, an empty new one never made. */
+  /** Keeps what was written: an emptied uncoloured note is removed, while
+      clearing note text on a highlight keeps the highlight intact. */
   async function saveNote(text: string) {
     const draft = notes?.editing;
     if (!draft) return;
     const body = text.trim();
     try {
       if (draft.id) {
-        annotations = body
+        annotations = body || draft.color
           ? await api.editAnnotation(draft.id, { text: body })
           : await api.deleteAnnotation(draft.id);
       } else if (body && draft.rects) {
@@ -652,9 +805,30 @@
   }
 
   async function removeAnnotation(item: Annotation) {
+    const activeBook = book?.path;
+    const isPdf = Boolean(book?.pdf);
     try {
       annotations = await api.deleteAnnotation(item.id);
-      flash(item.color ? 'Highlight removed' : 'Note removed');
+      flash(item.color ? 'Highlight removed' : 'Note removed', false, async () => {
+        if (!book || book.path !== activeBook) return;
+        if (isPdf && item.rects && item.rects.length > 0) {
+          annotations = await api.addPageAnnotation(
+            item.chapter,
+            item.rects,
+            item.color,
+            item.text,
+            item.quote ?? '',
+          );
+        } else if (!isPdf && item.slices.length > 0) {
+          annotations = await api.addAnnotation(
+            item.chapter,
+            [{ slices: item.slices, quote: item.quote }],
+            item.color,
+            item.text,
+          );
+        }
+        flash(item.color ? 'Highlight restored' : 'Note restored');
+      });
     } catch (e) {
       flash(String(e), true);
     }
@@ -716,9 +890,40 @@
   }
 
   async function removeMark(mark: Mark) {
+    const activeBook = book?.path;
+    const isPdf = Boolean(book?.pdf);
+    const totalChapters = book?.chapter_count ?? 1;
     try {
       marks = await api.deleteMark(mark.letter);
-      flash(`Bookmark ${mark.letter} removed`);
+      const canRestore = mark.here && mark.chapter !== null;
+      flash(
+        `Bookmark ${mark.letter} removed`,
+        false,
+        canRestore
+          ? async () => {
+              if (!book || book.path !== activeBook || mark.chapter === null) return;
+              if (isPdf) {
+                marks = await api.setPageMark(mark.letter, mark.chapter, {
+                  line: mark.node,
+                  snippet: mark.snippet,
+                  offset: 0,
+                });
+              } else if (mark.node !== null) {
+                marks = await api.setMark(
+                  mark.letter,
+                  { chapter: mark.chapter, node: mark.node, offset: 0 },
+                  {
+                    offset: mark.offset,
+                    snippet: mark.snippet,
+                    chapterTitle: mark.chapter_title ?? titleOf(mark.chapter),
+                  },
+                  (mark.chapter + 0.5) / Math.max(1, totalChapters),
+                );
+              }
+              flash(`Bookmark ${mark.letter} restored`);
+            }
+          : undefined,
+      );
     } catch (e) {
       flash(String(e), true);
     }
@@ -784,6 +989,7 @@
 
   async function openLookup(picked?: string) {
     const query = (picked ?? doc()?.selectedText())?.split(/\s+/).filter(Boolean).join(' ');
+    const context = doc()?.selectionContext() ?? null;
     if (!query) {
       flash('No text selected. Select text first, then look it up.');
       return;
@@ -799,10 +1005,8 @@
         flash('Launched the lookup command');
         return;
       }
-      await openPanel(() => {
-        lookup = { query, targets };
-        focus = 'lookup';
-      });
+      lookup = { query, targets, context };
+      focus = 'lookup';
     } catch (e) {
       flash(String(e), true);
     }
@@ -820,19 +1024,23 @@
   }
 
   async function findText(text: string) {
+    const seq = ++findSeq;
     const words = text.trim();
     if (!words) {
       clearFind();
     } else if (book?.pdf) {
       const any = (await pdfView?.find(words)) ?? false;
+      if (seq !== findSeq) return;
       found = { query: words, count: any ? null : 0, index: 0 };
     } else {
       const count = reader?.find(words) ?? 0;
+      if (seq !== findSeq) return;
       found = { query: words, count, index: reader?.findAt() ?? 0 };
     }
   }
 
   function clearFind() {
+    ++findSeq;
     clearTimeout(findTimer);
     found = null;
     reader?.findClear();
@@ -988,6 +1196,11 @@
   }
 
   function openLibrary() {
+    void refreshLibrary();
+    enterLibrary();
+  }
+
+  function enterLibrary() {
     releaseScroll();
     void flushPlace()
       .then(() => api.setReading(false))
@@ -1099,12 +1312,21 @@
       );
     } else if (view === 'library') {
       const path = target.closest('[data-book]')?.getAttribute('data-book');
+      const picked = path ? books.find((b) => b.path === path) : undefined;
       if (path) {
         library?.choose(path);
-        items.push(
-          { label: 'Open this book', keys: keysOf('nav', 'select'), run: () => void openBook(path) },
-          'separator',
-        );
+        items.push({ label: 'Open this book', keys: keysOf('nav', 'select'), run: () => void openBook(path) });
+        if (picked) {
+          items.push({
+            label: 'Remove from the library',
+            keys: keysOf('nav', 'delete_entry'),
+            run: () => void removeBook(picked),
+          });
+          for (const folder of folders.filter((f) => inFolder(path, f))) {
+            items.push({ label: `Remove the folder ${fileName(folder)}`, run: () => void removeFolder(folder) });
+          }
+        }
+        items.push('separator');
       }
       if (book) {
         items.push({
@@ -1114,6 +1336,9 @@
         });
       }
       items.push(
+        { label: 'Add a folder…', run: () => void chooseForLibrary(true) },
+        { label: 'Add books…', run: () => void chooseForLibrary(false) },
+        'separator',
         { label: 'Find a book', keys: keysOf('nav', 'start_search'), run: () => ask('books') },
         {
           label: `Order: ${SORT_NAMES[prefs.saved.library_sort]}`,
@@ -1149,16 +1374,14 @@
         }
         items.push('separator');
       }
-      if (marked?.color) {
+      if (marked) {
         items.push(
-          swatches('Colour'),
-          { label: 'Remove highlight', run: () => void removeAnnotation(marked) },
-          'separator',
-        );
-      } else if (marked) {
-        items.push(
-          { label: 'Edit note', run: () => void editNote(marked) },
-          { label: 'Remove note', run: () => void removeAnnotation(marked) },
+          swatches(marked.color ? 'Colour' : 'Highlight'),
+          { label: marked.text ? 'Edit note' : 'Add note', run: () => void editNote(marked) },
+          {
+            label: marked.color ? 'Remove highlight' : 'Remove note',
+            run: () => void removeAnnotation(marked),
+          },
           'separator',
         );
       }
@@ -1214,6 +1437,12 @@
             keys: keysOf('global', 'go_to_page'),
             run: () => ask('page'),
           });
+          if (prefs.saved.pdf_spread) {
+            items.push({
+              label: prefs.saved.pdf_spread_offset ? 'Pair from the first page' : 'First page on its own',
+              run: () => pdfView?.action('toggle_pdf_spread_offset'),
+            });
+          }
           if (book.pdf?.synctex && inText) {
             const spot = pdfView?.spotAt(point.x, point.y);
             if (spot) items.push({ label: 'Show the TeX source', run: () => showSource(spot) });
@@ -1221,7 +1450,7 @@
         }
         items.push('separator', {
           label: sidebarShown ? 'Hide contents' : 'Show contents',
-          disabled: lookup !== null || notes !== null || search !== null,
+          disabled: notes !== null || search !== null,
           run: toggleSidebar,
         });
         const free = [...'abcdefghijklmnopqrstuvwxyz'].find(
@@ -1363,8 +1592,16 @@
       case 'toggle_sort_order':
         nextSort();
         break;
+      case 'add_to_library':
+        if (library) addMenu(library.addMenuPoint());
+        break;
+      case 'delete_entry': {
+        const picked = library?.current();
+        if (picked) void removeBook(picked);
+        break;
+      }
       case 'cancel':
-        message = null;
+        toasts.clear();
         backToBook();
         break;
       case 'switch_nav_mode':
@@ -1539,7 +1776,7 @@
       case 'start_yank':
         break;
       case 'cancel':
-        message = null;
+        toasts.clear();
         if (found) clearFind();
         else if (raw !== null) raw = null;
         void closePanel();
@@ -1821,6 +2058,7 @@
 
     const targets = reader?.perfTargets();
     if (!targets) return;
+    const { measureScrolling } = await import('./lib/perf');
     const scrolling = await measureScrolling(
       targets.scrollEl,
       targets.scroller,
@@ -1836,65 +2074,142 @@
     });
   }
 
+  /** What a replay script's probe records of the app's own state. */
+  function scriptState() {
+    const labels = (items: MenuItem[]) =>
+      items.map((item) => (item === 'separator' ? '—' : `${item.label}${'disabled' in item && item.disabled ? ' (off)' : ''}`));
+    return {
+      view,
+      behind,
+      focus,
+      mode: mode.label,
+      vim: { mode: vimMode, pending: vimPending },
+      keys: pending,
+      awaitingMark: pendingMark,
+      zen,
+      sidebar: sidebarShown,
+      dropping,
+      book: book?.path ?? null,
+      chapter: chapter?.index ?? null,
+      current,
+      place: here(),
+      raw: raw !== null,
+      progress: Math.round(progress * 1000) / 1000,
+      found,
+      prompt,
+      message: toasts.current ? { text: toasts.current.text, error: toasts.current.error } : null,
+      flashed: toasts.recorded?.splice(0) ?? [],
+      menu: menu ? labels(menu.items) : null,
+      picture: picture?.src ?? null,
+      lookup: lookup?.query ?? null,
+      notes: notes ? { editing: notes.editing !== null } : null,
+      search: search !== null,
+      annotations: annotations.map(({ chapter, color, text }) => ({ chapter, color, text })),
+      marks: marks.map((mark) => `${mark.letter}@${mark.chapter}:${mark.node}`),
+      books: books.map((b) => b.path),
+      folders,
+      shelf: shelf?.book.path ?? null,
+      jumps: { back: jumps.canGoBack(here()), forward: jumps.canGoForward },
+      prefs: $state.snapshot(prefs.saved),
+      theme: prefs.theme.name,
+      font: prefs.font,
+      pdf: pdfInfo,
+    };
+  }
+
   /** What the backend says of its own accord: a watched PDF was read
       again, or an editor asked to see a line of TeX source. */
-  async function listenToBackend() {
+  async function listenToBackend(unlisteners: (() => void)[]) {
     // Started again with a file, or a book opened from the Finder.
-    await listen('open-request', () => void takeOpenRequest());
-    await listen<{ pages: [number, number][]; toc: TocEntry[] }>('pdf-reloaded', ({ payload }) => {
-      if (!book?.pdf) return;
-      book = { ...book, chapter_count: payload.pages.length, toc: payload.toc };
-      pdfView?.reloaded(payload.pages);
-      void loadNotes();
-      flash('The file changed and was read again');
-    });
-    await listen<{ file: string; line: number; target: PdfSpot | null }>(
-      'synctex-forward',
-      ({ payload }) => {
-        const name = payload.file.slice(payload.file.lastIndexOf('/') + 1);
-        if (!payload.target) {
-          flash(`SyncTeX: nothing in the document comes from ${name}:${payload.line}`);
-          return;
-        }
-        saveJump();
-        pdfView?.showSpot(payload.target);
-        flash(`SyncTeX: ${name}:${payload.line} is on page ${payload.target.page + 1}`);
-      },
+    unlisteners.push(await listen('open-request', () => void takeOpenRequest()));
+    unlisteners.push(
+      await getCurrentWebview().onDragDropEvent(({ payload }) => {
+        filesDragged(payload.type, 'paths' in payload ? payload.paths : []);
+      }),
+    );
+    const onScriptFiles = (event: Event) => {
+      const { kind, paths } = (event as CustomEvent).detail;
+      filesDragged(kind, paths);
+    };
+    addEventListener('script-files', onScriptFiles);
+    unlisteners.push(() => removeEventListener('script-files', onScriptFiles));
+    unlisteners.push(
+      await listen<{ pages: [number, number][]; toc: TocEntry[] }>('pdf-reloaded', ({ payload }) => {
+        if (!book?.pdf) return;
+        book = { ...book, chapter_count: payload.pages.length, toc: payload.toc };
+        pdfView?.reloaded(payload.pages);
+        void loadNotes();
+        flash('The file changed and was read again');
+      }),
+    );
+    unlisteners.push(
+      await listen<{ file: string; line: number; target: PdfSpot | null }>(
+        'synctex-forward',
+        ({ payload }) => {
+          const name = payload.file.split(/[\\/]/).pop() ?? payload.file;
+          if (!payload.target) {
+            flash(`SyncTeX: nothing in the document comes from ${name}:${payload.line}`);
+            return;
+          }
+          saveJump();
+          pdfView?.showSpot(payload.target);
+          flash(`SyncTeX: ${name}:${payload.line} is on page ${payload.target.page + 1}`);
+        },
+      ),
     );
   }
 
   /** Opens what the reader was asked to open while running, if anything. */
   async function takeOpenRequest() {
-    const request = await api.takeOpenRequest();
-    if (!request) return;
-    if (request.is_file) {
-      if (request.path !== book?.path) await openBook(request.path);
-    } else if (request.path.replace(/\/+$/, '') !== libraryDir.replace(/\/+$/, '')) {
-      flash(`The reader is already open on ${libraryDir}; close it to open another library`, true);
+    let lastBook: string | null = null;
+    while (true) {
+      const request = await api.takeOpenRequest();
+      if (!request) break;
+      if (request.is_file) {
+        shelveQuietly(request.path);
+        lastBook = request.path;
+      } else {
+        await addToLibrary([request.path]);
+      }
     }
+    if (lastBook && lastBook !== book?.path) await openBook(lastBook);
   }
 
-  async function start() {
+  async function start(unlisteners: (() => void)[]) {
     try {
       prefs.onerror = (text) => flash(text, true);
       // The window asks before it closes, so that the place in the book and
       // any setting still waiting to be saved are written down first.
-      await listen('close-requested', quit);
-      for (const warning of await prefs.load()) flash(warning, true);
+      unlisteners.push(await listen('close-requested', quit));
+      const warnings = await prefs.load();
+      if (warnings.length > 0) flash(warnings.join(' · '), true);
       void matchLetterHeight();
       const launch = await api.launchInfo();
-      libraryDir = launch.library_dir;
       keymap = new Keymap(await api.keymap());
-      await listenToBackend();
-      books = await api.listBooks();
+      await listenToBackend(unlisteners);
+      showShelf(await api.library());
       void loadRecency();
-      // A book opened from the Finder can arrive before the page listens.
-      const asked = await api.takeOpenRequest();
-      const first = asked?.is_file ? asked.path : launch.open_path;
+      // Books opened from the Finder can arrive before the page listens.
+      let askedBook: string | null = null;
+      while (true) {
+        const asked = await api.takeOpenRequest();
+        if (!asked) break;
+        if (asked.is_file) {
+          shelveQuietly(asked.path);
+          askedBook = asked.path;
+        } else {
+          await addToLibrary([asked.path]);
+        }
+      }
+      const first = askedBook ?? launch.open_path;
       if (first) await openBook(first);
       if (!book) view = 'library';
       if (launch.perf) await runPerf();
-      if (launch.script) await runScript(launch.script as ScriptStep[]);
+      if (launch.script) {
+        toasts.recorded = [];
+        const { runScript } = await import('./lib/script');
+        await runScript(launch.script as ScriptStep[], scriptState);
+      }
     } catch (e) {
       flash(String(e), true);
     }
@@ -1906,7 +2221,30 @@
 
   $effect(() => prefs.apply());
 
-  void start();
+  $effect(() => {
+    const title = view === 'reader' && book ? `${book.title} — Bookokrat` : 'Bookokrat Reader';
+    void getCurrentWindow()
+      .setTitle(title)
+      .catch(() => {});
+  });
+
+  if (navigator.userAgent.includes('Macintosh')) {
+    document.documentElement.classList.add('macos');
+  }
+
+  $effect(() => {
+    const unlisteners: (() => void)[] = [];
+    let cancelled = false;
+    void start(unlisteners).then(() => {
+      if (cancelled) {
+        for (const fn of unlisteners.splice(0)) fn();
+      }
+    });
+    return () => {
+      cancelled = true;
+      for (const fn of unlisteners.splice(0)) fn();
+    };
+  });
 </script>
 
 <svelte:window
@@ -1957,7 +2295,14 @@
           {vimPending}{pending.join(' ')}{pendingMark === 'set' ? 'm' : pendingMark === 'goto' ? '`' : ''}
         </span>
       {/if}
-      {#if message}<span class:error={message.error} class="message">{message.text}</span>{/if}
+      {#if toasts.current}
+        <span class:error={toasts.current.error} class="message" role={toasts.current.error ? 'alert' : 'status'} aria-live="polite">
+          {toasts.current.text}
+        </span>
+        {#if toasts.current.undo}
+          <button class="undo-btn" onclick={() => void runUndo()}>Undo</button>
+        {/if}
+      {/if}
       {#if view === 'help'}
         <span class="hint"><kbd>j</kbd><kbd>k</kbd>scroll</span>
         <span class="hint"><kbd>Esc</kbd>close</span>
@@ -1983,9 +2328,10 @@
         {/if}
       {:else if book?.pdf && pdfInfo}
         {#if found}<span class="finding">/{found.query}</span>{/if}
-        {#if prefs.saved.pdf_spread}<span>two pages</span>{/if}
+        {#if prefs.saved.pdf_spread}<span>two pages{prefs.saved.pdf_spread_offset ? ' · cover' : ''}</span>{/if}
         {#if !pdfInfo.themed}<span>original colours</span>{/if}
         {#if pdfInfo.watching}<span>watching file</span>{/if}
+        <span>{pdfInfo.fitMode === 'fit-width' ? 'fit width' : `${Math.round(pdfInfo.zoom * 100)}%`}</span>
         <span>page {pdfInfo.page + 1} of {pdfInfo.pages}</span>
       {:else if chapter}
         {#if raw !== null}<span>HTML source</span>{/if}
@@ -2022,11 +2368,11 @@
     class:bordered={zen && prefs.saved.zen_border}
     class:pages={Boolean(book?.pdf)}
     class:left-edge={!sidebarShown}
-    class:right-edge={!lookup && !notes && !search}
+    class:right-edge={!notes && !search}
   >
     <main onpointerdown={() => (focus = 'content')}>
       {#if !zen}
-        <header>
+        <header data-tauri-drag-region>
           <button
             class="icon"
             aria-label="Toggle sidebar"
@@ -2035,12 +2381,14 @@
           >
             <svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="2" y="3" width="14" height="12" rx="3"></rect><path d="M7 3v12"></path></svg>
           </button>
-          <div class="running">
+          <div class="running" data-tauri-drag-region>
             {#if book}
               <span class="book">{book.title}</span>
-              {#if chapter && scrollTop > CHAPTER_HEAD_AFTER}
-                <span aria-hidden="true">·</span>
-                <span class="chapter">{chapter.title}</span>
+              {#if chapter}
+                <span class="chapter-head" class:shown={scrollTop > CHAPTER_HEAD_AFTER}>
+                  <span aria-hidden="true">·</span>
+                  <span class="chapter">{chapter.title}</span>
+                </span>
               {/if}
             {/if}
           </div>
@@ -2111,10 +2459,15 @@
               if (found) found = { ...found, count, index };
             }}
           />
+        {:else if chapterError && book}
+          <div class="empty">
+            <p class="lead">Could not load this chapter</p>
+            <p class="detail">{chapterError.text}</p>
+            <button class="retry" onclick={() => void showChapter(chapterError!.index)}>Try again</button>
+          </div>
         {:else if !book}
           <div class="empty">
             <p class="lead">Choose a book from the library</p>
-            <p>{libraryDir}</p>
           </div>
         {/if}
         {#if !zen && !book?.pdf}
@@ -2124,20 +2477,24 @@
       </div>
     </main>
     {#if !zen}{@render statusLine()}{/if}
+    {#if lookup}
+      {#key lookup}
+        <Lookup
+          bind:this={lookupPanel}
+          query={lookup.query}
+          targets={lookup.targets}
+          context={lookup.context}
+          language={book?.language}
+          focused={focus === 'lookup'}
+          onfocus={() => (focus = 'lookup')}
+          onclose={closeLookup}
+          onflash={flash}
+        />
+      {/key}
+    {/if}
   </div>
 
-  {#if lookup}
-    {#key lookup}
-      <Lookup
-        bind:this={lookupPanel}
-        query={lookup.query}
-        targets={lookup.targets}
-        focused={focus === 'lookup'}
-        onclose={() => void closePanel()}
-        onflash={flash}
-      />
-    {/key}
-  {:else if notes}
+  {#if notes}
     <Notes
       bind:this={notesPanel}
       {annotations}
@@ -2146,6 +2503,7 @@
       quoteOf={quoteFor}
       editing={notes.editing}
       focused={focus === 'notes'}
+      onfocus={() => (focus = 'notes')}
       onjump={(row) => {
         if (row.mark) void gotoMark(row.mark);
         else if (row.note) gotoNote(row.note);
@@ -2170,6 +2528,7 @@
         initial={search.initial}
         paged={Boolean(book?.pdf)}
         focused={focus === 'search'}
+        onfocus={() => (focus = 'search')}
         onjump={(hit) => void gotoHit(hit)}
         onkeep={(query, hits) => (lastSearch = query ? { query, hits } : null)}
         onclose={() => void closePanel()}
@@ -2183,11 +2542,14 @@
       <Library
         bind:this={library}
         books={shelfBooks}
-        directory={libraryDir}
+        {folders}
         order={SORT_NAMES[prefs.saved.library_sort]}
+        progress={bookProgress}
         currentBook={book?.path ?? null}
         onopen={(b) => void openBook(b.path)}
         onselect={(b, details) => (shelf = b ? { book: b, details } : null)}
+        onadd={addMenu}
+        onchoose={(chooseFolders) => void chooseForLibrary(chooseFolders)}
       />
       {@render statusLine()}
     </div>
@@ -2247,12 +2609,38 @@
     </div>
   {/if}
 
+  {#if dropping}
+    <div class="drop" aria-hidden="true"><span>Drop folders or books to add them to the library</span></div>
+  {/if}
   {#if menu}
     <Menu bind:this={menuPanel} x={menu.x} y={menu.y} items={menu.items} onclose={() => (menu = null)} />
   {/if}
 </div>
 
 <style>
+  /* Files dragged over the window: where they will go. */
+  .drop {
+    position: absolute;
+    inset: 14px;
+    z-index: 30;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 1.5px dashed var(--ring);
+    border-radius: 14px;
+    background: color-mix(in srgb, var(--chrome) 82%, transparent);
+    pointer-events: none;
+  }
+
+  .drop span {
+    padding: 8px 16px;
+    border-radius: 18px;
+    background: var(--raised);
+    color: var(--heading);
+    font-size: 13.5px;
+    box-shadow: 0 8px 24px var(--shadow);
+  }
+
   .app {
     position: relative;
     height: 100%;
@@ -2260,6 +2648,7 @@
   }
 
   .stage {
+    position: relative;
     flex: 1;
     min-width: 0;
     display: flex;
@@ -2320,6 +2709,10 @@
     padding: 0 10px;
   }
 
+  :global(.macos) .left-edge main header {
+    padding-left: 78px;
+  }
+
   .icon {
     width: 36px;
     height: 36px;
@@ -2359,6 +2752,24 @@
     text-overflow: ellipsis;
   }
 
+  .running .chapter-head {
+    min-width: 0;
+    display: inline-flex;
+    align-items: baseline;
+    gap: 10px;
+    max-width: 0;
+    opacity: 0;
+    overflow: hidden;
+    transition:
+      opacity 180ms ease,
+      max-width 180ms ease;
+  }
+
+  .running .chapter-head.shown {
+    max-width: 50%;
+    opacity: 1;
+  }
+
   .running .chapter {
     font-style: italic;
     overflow: hidden;
@@ -2396,6 +2807,15 @@
     inset: 0;
     display: flex;
     background: var(--chrome);
+    animation: fade-in 120ms ease-out;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .overlay,
+    .running .chapter-head {
+      animation: none;
+      transition: none;
+    }
   }
 
   .overlay.shelf {
@@ -2428,6 +2848,30 @@
   .empty .lead {
     font-family: var(--font-reading);
     font-size: 22px;
+    color: var(--heading);
+  }
+
+  .empty .detail {
+    max-width: 420px;
+    font-size: 13px;
+    text-align: center;
+    color: var(--muted);
+  }
+
+  .empty .retry {
+    margin-top: 8px;
+    padding: 6px 14px;
+    border: 1px solid var(--hairline);
+    border-radius: 6px;
+    background: var(--panel);
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+  }
+
+  .empty .retry:hover {
+    border-color: var(--accent);
     color: var(--heading);
   }
 
@@ -2539,5 +2983,21 @@
 
   .message.error {
     color: var(--error);
+  }
+
+  .undo-btn {
+    flex: none;
+    padding: 2px 8px;
+    border: 1px solid var(--hairline);
+    border-radius: 4px;
+    background: var(--panel);
+    color: var(--accent);
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .undo-btn:hover {
+    border-color: var(--accent);
+    color: var(--heading);
   }
 </style>

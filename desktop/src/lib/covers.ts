@@ -18,9 +18,11 @@ const CLOTHS: [string, string][] = [
   ['#4a3f33', '#eadfca'],
 ];
 
+import { fileName } from './paths';
+
 /** The same book always gets the same cover: the choice hangs on its file name. */
 export function coverFor(path: string): { cloth: string; ink: string } {
-  const name = path.slice(path.lastIndexOf('/') + 1);
+  const name = fileName(path);
   let hash = 0;
   for (const ch of name) hash = (hash * 31 + ch.codePointAt(0)!) >>> 0;
   const [cloth, ink] = CLOTHS[hash % CLOTHS.length]!;

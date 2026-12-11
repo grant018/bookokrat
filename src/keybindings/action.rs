@@ -136,6 +136,7 @@ pub enum Action {
     Collapse,
     Expand,
     SwitchNavMode,
+    AddToLibrary,
 
     // === History/Comments viewer ===
     DeleteEntry,
@@ -270,6 +271,7 @@ impl Action {
         Action::Collapse,
         Action::Expand,
         Action::SwitchNavMode,
+        Action::AddToLibrary,
         Action::DeleteEntry,
         Action::CopyEntry,
         Action::ExportComments,
@@ -421,6 +423,7 @@ impl Action {
             Collapse => "Collapse the current TOC entry",
             Expand => "Expand the current TOC entry",
             SwitchNavMode => "Switch between book list and table of contents",
+            AddToLibrary => "Add folders or books to the library (desktop reader)",
 
             // History / comments viewer
             DeleteEntry => "Delete the highlighted entry",
@@ -520,7 +523,8 @@ mod tests {
                 TogglePdfPageLayout | TogglePdfRenderMode | TogglePdfLinkHighlight => a,
                 DumpDebugState | SynctexInverse => a,
                 ScrollDown | ScrollUp => a,
-                ToggleSortOrder | CollapseAll | ExpandAll | Collapse | Expand | SwitchNavMode => a,
+                ToggleSortOrder | CollapseAll | ExpandAll | Collapse | Expand | SwitchNavMode
+                | AddToLibrary => a,
                 DeleteEntry | CopyEntry | ExportComments | EnterCommentNav => a,
                 Cancel | ReloadKeybindings | NextTab | PrevTab => a,
             }

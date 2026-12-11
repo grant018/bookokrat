@@ -24,8 +24,11 @@ export class JumpList {
   private entries: JumpLocation[] = [];
   /** Index of the entry the reader is at, or null when at the newest place. */
   private at: number | null = null;
+  private limit: number;
 
-  constructor(private limit: number) {}
+  constructor(limit: number) {
+    this.limit = limit;
+  }
 
   private add(location: JumpLocation) {
     // Leaving the same block again keeps one entry, with the newer cursor

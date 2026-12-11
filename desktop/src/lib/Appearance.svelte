@@ -2,7 +2,7 @@
   import { tick } from 'svelte';
   import { api, type Chapter } from './api';
   import Blocks from './Blocks.svelte';
-  import { FONTS, fontStack } from './fonts';
+  import { FONTS, fontStack, loadAllBundledFonts } from './fonts';
   import { prefs } from './prefs.svelte';
   import type { Snippet } from 'svelte';
   import type { Theme } from './themes';
@@ -65,6 +65,10 @@
     const needle = filter.trim().toLowerCase();
     const all = installed ?? [];
     return (needle ? all.filter((name) => name.toLowerCase().includes(needle)) : all).slice(0, 300);
+  });
+
+  $effect(() => {
+    loadAllBundledFonts();
   });
 
   // Keeps the keyboard cursor on screen when a list is taller than the window.
@@ -400,6 +404,10 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+  }
+
+  :global(.macos) .fonts {
+    padding-top: 38px;
   }
 
   .heading {

@@ -51,6 +51,16 @@
   let cursor = $state(0);
   let listEl: HTMLElement;
 
+  // Reset collapsed TOC sections when switching to another book.
+  let lastBookPath = '';
+  $effect(() => {
+    const path = book?.path ?? '';
+    if (path !== lastBookPath) {
+      lastBookPath = path;
+      collapsed = new Set();
+    }
+  });
+
   function flatten(entries: TocEntry[], depth: number, prefix: string, out: Row[]) {
     entries.forEach((entry, i) => {
       const key = `${prefix}${i}`;
@@ -213,7 +223,7 @@
 </script>
 
 <nav class:focused style:width="{width}px" aria-label="Contents">
-  <div class="top">
+  <div class="top" data-tauri-drag-region>
     <button class="back" onclick={onlibrary}>
       <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 4L5.5 8l4 4"></path></svg>
       Library
@@ -281,6 +291,10 @@
     padding: 16px 10px 0 16px;
   }
 
+  :global(.macos) nav {
+    padding-top: 38px;
+  }
+
   .top {
     flex: none;
     display: flex;
@@ -335,7 +349,7 @@
     position: absolute;
     inset: 2px -4.5px 2px 12px;
     border-radius: 0 1px 1px 0;
-    background: repeating-linear-gradient(90deg, #efe8d6 0 1px, #cfc7b3 1px 2px);
+    background: repeating-linear-gradient(90deg, var(--edge-light) 0 1px, var(--edge-dark) 1px 2px);
   }
 
   .cover {

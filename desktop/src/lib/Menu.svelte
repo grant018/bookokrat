@@ -145,6 +145,13 @@
     border: 1px solid var(--line);
     background: var(--raised);
     box-shadow: 0 12px 32px var(--shadow);
+    animation: pop-in 90ms ease-out;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .menu {
+      animation: none;
+    }
   }
 
   button {

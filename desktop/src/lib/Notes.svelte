@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import type { Annotation, Mark } from './api';
-  import { SmoothScroller } from './scroller';
+  import { fileName } from './paths';
 
   type Row = { key: string; mark?: Mark; note?: Annotation; heading?: string };
 
@@ -20,6 +20,7 @@
     oncopy,
     onexport,
     onclose,
+    onfocus,
   }: {
     annotations: Annotation[];
     marks: Mark[];
@@ -39,6 +40,7 @@
     /** Writes every highlight and note out as Markdown. */
     onexport: () => void;
     onclose: () => void;
+    onfocus?: () => void;
   } = $props();
 
   let cursor = $state(0);
@@ -48,13 +50,17 @@
   let filterEl = $state<HTMLInputElement>();
   /** Words that listed notes and bookmarks must have; null when not filtering. */
   let filter = $state<string | null>(null);
-  let scroller: SmoothScroller | undefined;
 
-  /** Highlights and notes in reading order, each chapter under its title. */
+  /** Highlights and notes in reading order, each chapter under its title.
+      EPUB annotations sort by `(chapter, node, start)`; PDF annotations sort
+      by `(page, topY, leftX)`. */
   let rows = $derived.by((): Row[] => {
     const ordered = [...annotations].sort((a, b) => {
+      if (a.chapter !== b.chapter) return a.chapter - b.chapter;
       const [x, y] = [a.slices[0], b.slices[0]];
-      return a.chapter - b.chapter || (x?.node ?? 0) - (y?.node ?? 0) || (x?.start ?? 0) - (y?.start ?? 0);
+      if (x || y) return (x?.node ?? 0) - (y?.node ?? 0) || (x?.start ?? 0) - (y?.start ?? 0);
+      const [ar, br] = [a.rects?.[0], b.rects?.[0]];
+      return (ar?.[1] ?? 0) - (br?.[1] ?? 0) || (ar?.[0] ?? 0) - (br?.[0] ?? 0);
     });
     const needle = filter?.trim().toLowerCase() ?? '';
     const has = (...texts: (string | null | undefined)[]) =>
@@ -73,12 +79,6 @@
   });
 
   $effect(() => {
-    if (!listEl) return;
-    scroller = new SmoothScroller(listEl);
-    return () => scroller?.stop();
-  });
-
-  $effect(() => {
     if (cursor >= rows.length) cursor = Math.max(0, rows.length - 1);
     void tick().then(() => listEl?.querySelector('.cursor')?.scrollIntoView({ block: 'nearest' }));
   });
@@ -89,10 +89,6 @@
     draft = editing.text;
     void tick().then(() => fieldEl?.focus());
   });
-
-  function fileName(path: string): string {
-    return path.slice(path.lastIndexOf('/') + 1);
-  }
 
   function move(delta: number) {
     cursor = Math.max(0, Math.min(rows.length - 1, cursor + delta));
@@ -177,7 +173,7 @@
     else if (token === 'q') onclose();
     else if (token === 'Home') move(-rows.length);
     else if (token === 'End') move(rows.length);
-    else if ((token === 'a' || token === 'e') && row?.note && row.note.color === null) onedit(row.note);
+    else if ((token === 'a' || token === 'e') && row?.note) onedit(row.note);
   }
 
   function onFieldKey(event: KeyboardEvent) {
@@ -190,15 +186,34 @@
   }
 </script>
 
-<aside aria-label="Notes and bookmarks" class:focused>
+<aside aria-label="Notes and bookmarks" class:focused onpointerdown={() => onfocus?.()}>
   <div class="top">
     <span class="label">{editing ? 'NOTE' : 'NOTES AND BOOKMARKS'}</span>
-    {#if !editing && annotations.length > 0}
-      <button class="export" onclick={onexport}>Export</button>
+    {#if !editing}
+      <div class="top-actions">
+        {#if annotations.length > 0 || marks.length > 0}
+          <button
+            class="export"
+            onclick={() => {
+              filter = filter === null ? '' : null;
+              if (filter !== null) void tick().then(() => filterEl?.focus());
+            }}
+          >
+            {filter === null ? 'Filter' : 'Clear'}
+          </button>
+        {/if}
+        {#if annotations.length > 0}
+          <button class="export" onclick={onexport}>Export</button>
+        {/if}
+        <button class="close" aria-label="Close notes" onclick={onclose}>
+          <kbd>Esc</kbd>
+        </button>
+      </div>
+    {:else}
+      <button class="close" aria-label="Close notes" onclick={() => onsave(draft)}>
+        <kbd>Esc</kbd>
+      </button>
     {/if}
-    <button class="close" aria-label="Close notes" onclick={editing ? () => onsave(draft) : onclose}>
-      <kbd>Esc</kbd>
-    </button>
   </div>
 
   {#if editing}
@@ -274,8 +289,45 @@
               {/if}
             </div>
           {/if}
+          <div class="row-actions">
+            {#if row.note}
+              <button
+                class="row-btn"
+                title={row.note.text ? 'Edit note' : 'Add note'}
+                onclick={(e) => {
+                  e.stopPropagation();
+                  onedit(row.note!);
+                }}
+              >
+                {row.note.text ? 'Edit' : 'Note'}
+              </button>
+            {/if}
+            <button
+              class="row-btn"
+              title="Copy"
+              onclick={(e) => {
+                e.stopPropagation();
+                copyRow(row);
+              }}
+            >
+              Copy
+            </button>
+            <button
+              class="row-btn danger"
+              title="Remove"
+              onclick={(e) => {
+                e.stopPropagation();
+                ondelete(row);
+              }}
+            >
+              ×
+            </button>
+          </div>
         </div>
       {/each}
+      {#if filter?.trim() && rows.length === 0}
+        <p class="empty">No notes or bookmarks match “{filter.trim()}”.</p>
+      {/if}
       {#if annotations.length === 0}
         <div class="caption chapter">Highlights and notes</div>
         <p class="empty">
@@ -490,11 +542,54 @@
     box-shadow: inset 0 0 0 2px var(--note);
   }
 
+  .top-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
   .body {
+    flex: 1;
     min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 4px;
+  }
+
+  .row-actions {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    opacity: 0;
+    transition: opacity 100ms ease;
+  }
+
+  .row:hover .row-actions,
+  .row.cursor .row-actions,
+  .row:focus-within .row-actions {
+    opacity: 1;
+  }
+
+  .row-btn {
+    padding: 2px 6px;
+    border: 1px solid var(--hairline);
+    border-radius: 4px;
+    background: var(--bg);
+    color: var(--muted);
+    font: inherit;
+    font-size: 11px;
+    cursor: pointer;
+  }
+
+  .row-btn:hover {
+    border-color: var(--accent);
+    color: var(--heading);
+  }
+
+  .row-btn.danger:hover {
+    border-color: var(--error);
+    color: var(--error);
   }
 
   .quote {

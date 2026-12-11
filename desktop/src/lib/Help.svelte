@@ -89,6 +89,8 @@
         { label: 'Open the book', actions: [['nav', 'select']] },
         { label: 'Find a book, then the next, the one before', actions: [['nav', 'start_search'], ['nav', 'next_search_match'], ['nav', 'prev_search_match']] },
         { label: 'Change the order', actions: [['nav', 'toggle_sort_order']] },
+        { label: 'Add folders or books', actions: [['nav', 'add_to_library']] },
+        { label: 'Remove the book from the library', actions: [['nav', 'delete_entry']] },
         { label: 'Reading history', actions: [['global', 'toggle_reading_history']] },
         { label: 'Back to the book you were reading', actions: [['nav', 'switch_nav_mode']] },
       ],
@@ -212,7 +214,7 @@
 </script>
 
 <section class="help" aria-label="Keyboard shortcuts">
-  <header>
+  <header data-tauri-drag-region>
     <button class="back" aria-label="Close keyboard shortcuts" onclick={onclose}>
       <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 4L5.5 8l4 4"></path></svg>
     </button>

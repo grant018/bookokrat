@@ -1,7 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod dto;
-#[cfg(target_os = "linux")]
+mod epub;
+#[cfg(all(target_os = "linux", feature = "test-harness"))]
 mod harness;
 mod history;
 mod instance;
@@ -10,450 +11,56 @@ mod notes;
 mod pdf;
 mod place;
 mod prefs;
+mod protocols;
 mod search;
+mod shelf;
+mod state;
 
+use crate::epub::{
+    OpenBook, TocDto, chapter_names, cover_id, first_heading, group_chapters, reading_start,
+    retarget, toc_dto,
+};
+use crate::protocols::{book_cover, book_resource, page_image, respond_or_500};
+use crate::state::{
+    AppState, BookDetails, CachedDetails, FileStamp, absolute, file_name, file_stem, file_stamp,
+    is_paged, new_opening, sanitize_synctex_file,
+};
 use bookokrat::annotations::HighlightColor;
 use bookokrat::book_manager::{BookFormat, BookManager};
 use bookokrat::keybindings::context::KeyContext;
 use bookokrat::keybindings::notation::KeyInput;
-use bookokrat::markdown::{Block, Document};
 use bookokrat::marks::MarkLocation;
-use bookokrat::parsing::book_styles::{self, StyleSheet};
-use bookokrat::parsing::html_to_markdown::HtmlToMarkdownConverter;
 use bookokrat::parsing::toc_parser::TocParser;
-use bookokrat::settings::{RuntimeSettings, Settings};
 use bookokrat::system_command::{RealSystemCommandExecutor, SystemCommandExecutor};
-use bookokrat::table_of_contents::TocItem;
 use crossterm::event::{KeyCode, KeyModifiers};
-use epub::doc::EpubDoc;
-use image::codecs::jpeg::JpegEncoder;
-use image::imageops::FilterType;
 use serde::{Deserialize, Serialize};
-use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::hash::{Hash, Hasher};
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
-type Epub = EpubDoc<BufReader<File>>;
-
-/// The library shows covers small, so each is scaled down once and kept.
-/// These bounds leave room for a high-density screen.
-const COVER_MAX_WIDTH: u32 = 480;
-const COVER_MAX_HEIGHT: u32 = 720;
-const COVER_JPEG_QUALITY: u8 = 88;
 /// How long a closing window waits for the page to save what is pending.
 const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 
-/// A name for one opening of a book, never reused, not even by a later run
-/// of the app. It leads the URLs of the book's images and pages, so the web
-/// view's cache cannot answer for one book with another's pictures.
-fn new_opening() -> String {
-    static LAUNCHED: std::sync::LazyLock<u128> = std::sync::LazyLock::new(|| {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|since| since.as_nanos())
-            .unwrap_or_default()
-    });
-    static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let count = OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("{:x}-{count}", *LAUNCHED)
-}
-
-/// A book is a run of files (its spine), and publishers often split one
-/// chapter over several: the text up to a full-page map, the map, the text
-/// after it. The reader shows each chapter whole, so its chapters are groups
-/// of files. The terminal app and the bookmarks it shares count by file, so
-/// places are translated on the way in and out.
-struct OpenBook {
-    path: String,
-    opening: String,
-    title: String,
-    author: Option<String>,
-    doc: Epub,
-    /// The files of each chapter, as spine positions.
-    chapters: Vec<Vec<usize>>,
-    /// For each spine position, its chapter and where it comes in it.
-    chapter_of: Vec<(usize, usize)>,
-    chapter_titles: HashMap<usize, String>,
-    chapter_paths: HashMap<PathBuf, (usize, usize)>,
-    /// The block each file of a chapter starts at, once counted.
-    part_starts: HashMap<usize, Vec<usize>>,
-    /// The book's style sheets as read so far, by the files and the CSS
-    /// written in place that a chapter draws them from.
-    styles: HashMap<String, Arc<StyleSheet>>,
-    /// The whole book's text, read the first time it is searched.
-    engine: Option<search::Index>,
-    /// Each chapter's title and number of words, counted along with `engine`.
-    words: Option<Vec<(usize, String, usize)>>,
-}
-
-impl OpenBook {
-    /// A copy of the book that reads from `doc`, a second opening of the
-    /// same file, so that long reading can go on outside the lock.
-    fn twin(&self, doc: Epub) -> OpenBook {
-        OpenBook {
-            path: self.path.clone(),
-            opening: self.opening.clone(),
-            title: self.title.clone(),
-            author: self.author.clone(),
-            doc,
-            chapters: self.chapters.clone(),
-            chapter_of: self.chapter_of.clone(),
-            chapter_titles: self.chapter_titles.clone(),
-            chapter_paths: self.chapter_paths.clone(),
-            part_starts: self.part_starts.clone(),
-            styles: self.styles.clone(),
-            engine: None,
-            words: None,
-        }
-    }
-
-    fn document(&mut self, spine_index: usize) -> Result<(Option<PathBuf>, Document), String> {
-        if !self.doc.set_current_chapter(spine_index) {
-            return Err(format!("The book has no file {spine_index}"));
-        }
-        let path = self.doc.get_current_path();
-        let (html, _mime) = self.doc.get_current_str().unwrap_or_default();
-        Ok((
-            path,
-            HtmlToMarkdownConverter::keeping_scripts().convert(&html),
-        ))
-    }
-
-    /// The file as the page shows it: the blocks of `document`, with what
-    /// the book's style sheets say about the text kept.
-    fn styled_document(
-        &mut self,
-        spine_index: usize,
-    ) -> Result<(Option<PathBuf>, Document), String> {
-        if !self.doc.set_current_chapter(spine_index) {
-            return Err(format!("The book has no file {spine_index}"));
-        }
-        let path = self.doc.get_current_path();
-        let (html, _mime) = self.doc.get_current_str().unwrap_or_default();
-        let styles = self.styles_of(path.as_deref(), &html);
-        Ok((
-            path,
-            HtmlToMarkdownConverter::keeping_scripts()
-                .styled_by(styles)
-                .convert(&html),
-        ))
-    }
-
-    fn styles_of(&mut self, chapter_path: Option<&Path>, html: &str) -> Arc<StyleSheet> {
-        let sources = book_styles::sources(html);
-        let folder = chapter_path
-            .and_then(Path::parent)
-            .unwrap_or_else(|| Path::new(""));
-        let files: Vec<PathBuf> = sources
-            .linked
-            .iter()
-            .map(|href| {
-                let href = href.split(['#', '?']).next().unwrap_or(href);
-                dto::normalize(&folder.join(dto::percent_decode(href)))
-            })
-            .collect();
-        let mut key = String::new();
-        for file in &files {
-            key.push_str(&file.to_string_lossy());
-            key.push('\n');
-        }
-        for css in &sources.embedded {
-            key.push('\n');
-            key.push_str(css);
-        }
-        if let Some(known) = self.styles.get(&key) {
-            return known.clone();
-        }
-        let mut sheet = StyleSheet::default();
-        for file in &files {
-            match self.doc.get_resource_str_by_path(file) {
-                Some(css) => sheet.add(&css),
-                None => log::warn!("Failed to read the style sheet {file:?} from the book"),
-            }
-        }
-        for css in &sources.embedded {
-            sheet.add(css);
-        }
-        let sheet = Arc::new(sheet);
-        self.styles.insert(key, sheet.clone());
-        sheet
-    }
-
-    fn part_starts(&mut self, chapter: usize) -> Result<Vec<usize>, String> {
-        if let Some(starts) = self.part_starts.get(&chapter) {
-            return Ok(starts.clone());
-        }
-        let parts = self
-            .chapters
-            .get(chapter)
-            .cloned()
-            .ok_or_else(|| format!("Chapter {chapter} is out of range"))?;
-        let mut starts = Vec::with_capacity(parts.len());
-        let mut blocks = 0;
-        for part in parts {
-            starts.push(blocks);
-            blocks += self.document(part)?.1.blocks.len();
-        }
-        self.part_starts.insert(chapter, starts.clone());
-        Ok(starts)
-    }
-
-    /// A place counted by the reader's chapters, as the file and block the
-    /// terminal app would record.
-    fn place_by_file(&mut self, place: place::Place) -> Result<place::Place, String> {
-        let starts = self.part_starts(place.chapter)?;
-        let part = starts
-            .iter()
-            .rposition(|start| *start <= place.node)
-            .unwrap_or(0);
-        Ok(place::Place {
-            chapter: self.chapters[place.chapter][part],
-            node: place.node - starts[part],
-            offset: place.offset,
-        })
-    }
-
-    /// The spine position of one of the book's files, from its path in the book.
-    fn file_of(&self, href: &str) -> Option<usize> {
-        self.doc.spine.iter().position(|item| {
-            self.doc.resources.get(&item.idref).is_some_and(|resource| {
-                let path = resource.path.to_string_lossy();
-                path == href || path.contains(href) || href.contains(&*path)
-            })
-        })
-    }
-
-    fn href_of(&self, spine_index: usize) -> String {
-        self.doc
-            .spine
-            .get(spine_index)
-            .and_then(|item| self.doc.resources.get(&item.idref))
-            .map(|resource| resource.path.to_string_lossy().into_owned())
-            .unwrap_or_else(|| format!("chapter_{spine_index}"))
-    }
-
-    fn chapter_title(&mut self, chapter: usize) -> String {
-        if let Some(title) = self.chapter_titles.get(&chapter) {
-            return title.clone();
-        }
-        self.chapters
-            .get(chapter)
-            .and_then(|parts| parts.first().copied())
-            .and_then(|part| self.document(part).ok())
-            .and_then(|(_, document)| first_heading(&document))
-            .unwrap_or_else(|| format!("Chapter {}", chapter + 1))
-    }
-
-    /// Each chapter's title and its text as lines to search, with the
-    /// chapter block each line is in.
-    fn text_by_chapter(
-        &mut self,
-    ) -> Result<Vec<(usize, String, Vec<bookokrat::search_engine::SearchLine>)>, String> {
-        let mut out = Vec::with_capacity(self.chapters.len());
-        for chapter in 0..self.chapters.len() {
-            let starts = self.part_starts(chapter)?;
-            let mut lines = Vec::new();
-            for (part, first) in self.chapters[chapter].clone().into_iter().zip(starts) {
-                lines.extend(search::lines_of(&self.document(part)?.1, first));
-            }
-            out.push((chapter, self.chapter_title(chapter), lines));
-        }
-        Ok(out)
-    }
-
-    /// A contents list made of the book's headings: every heading at the
-    /// most important level used more than once, and any above it, in
-    /// reading order. Calibre's catalogue page and pages kept out of the
-    /// reading order are left out.
-    fn heading_contents(&mut self) -> Result<Vec<TocDto>, String> {
-        let mut found: Vec<(u8, usize, usize, String)> = Vec::new();
-        for chapter in 0..self.chapters.len() {
-            let mut starts = Vec::new();
-            let mut blocks = 0;
-            for spine_index in self.chapters[chapter].clone() {
-                starts.push(blocks);
-                if !self.doc.set_current_chapter(spine_index) {
-                    return Err(format!("The book has no file {spine_index}"));
-                }
-                let (html, _mime) = self.doc.get_current_str().unwrap_or_default();
-                let document = HtmlToMarkdownConverter::keeping_scripts().convert(&html);
-                let linear = self
-                    .doc
-                    .spine
-                    .get(spine_index)
-                    .is_none_or(|item| item.linear);
-                if linear && !is_jacket(&html) {
-                    for (index, node) in document.blocks.iter().enumerate() {
-                        headings_in(node, &mut |level, title| {
-                            found.push((level, chapter, blocks + index, title));
-                        });
-                    }
-                }
-                blocks += document.blocks.len();
-            }
-            self.part_starts.insert(chapter, starts);
-        }
-        let mut uses: HashMap<u8, usize> = HashMap::new();
-        for (level, ..) in &found {
-            *uses.entry(*level).or_default() += 1;
-        }
-        let Some(deepest) = (1..=6).find(|level| uses.get(level).is_some_and(|n| *n >= 2)) else {
-            return Ok(Vec::new());
-        };
-        Ok(found
-            .into_iter()
-            .filter(|(level, ..)| *level <= deepest)
-            .map(|(_, chapter, node, title)| TocDto {
-                title,
-                chapter: Some(chapter),
-                anchor: None,
-                node: Some(node),
-                children: Vec::new(),
-            })
-            .collect())
-    }
-
-    fn place_by_chapter(&mut self, place: place::Place) -> Result<place::Place, String> {
-        let (chapter, part) = *self
-            .chapter_of
-            .get(place.chapter)
-            .ok_or_else(|| format!("The book has no file {}", place.chapter))?;
-        let starts = self.part_starts(chapter)?;
-        Ok(place::Place {
-            chapter,
-            node: starts[part] + place.node,
-            offset: place.offset,
-        })
-    }
-}
-
-struct AppState {
-    library_dir: String,
-    open_path: Option<String>,
-    perf_out: Option<PathBuf>,
-    /// A replay script for automated visual checks: a JSON list of steps the
-    /// frontend plays back (key presses, pauses, screenshots) before quitting.
-    script: Option<PathBuf>,
-    book: Mutex<Option<OpenBook>>,
-    pdf: pdf::Shared,
-    lookups: lookup::Running,
-}
-
-impl AppState {
-    fn from_env() -> Self {
-        let target = std::env::args().skip(1).find(|a| !a.starts_with('-'));
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        // Without a file to open, the book that was open last time comes
-        // back; without a folder either, so does the library it was in.
-        let resumed = || place::resume_target().map(PathBuf::from);
-        let (library_dir, open_path) = match target.map(|t| absolute(&cwd, &t)) {
-            Some(path) if path.is_file() => (
-                path.parent().map(Path::to_path_buf).unwrap_or(cwd),
-                Some(path),
-            ),
-            Some(path) => (path, resumed()),
-            None => match resumed() {
-                Some(book) => (
-                    place::last_library()
-                        .filter(|dir| book.starts_with(dir))
-                        .or_else(|| book.parent().map(Path::to_path_buf))
-                        .unwrap_or(cwd),
-                    Some(book),
-                ),
-                None => (place::last_library().unwrap_or(cwd), None),
-            },
-        };
-        place::set_library(&library_dir);
-        Self {
-            library_dir: library_dir.to_string_lossy().into_owned(),
-            open_path: open_path.map(|p| p.to_string_lossy().into_owned()),
-            perf_out: std::env::var_os("BOOKOKRAT_READER_PERF").map(PathBuf::from),
-            script: std::env::var_os("BOOKOKRAT_READER_SCRIPT").map(PathBuf::from),
-            book: Mutex::new(None),
-            pdf: Mutex::new(None),
-            lookups: lookup::Running::default(),
-        }
-    }
-
-    fn manager(&self) -> BookManager {
-        let mut manager = BookManager::new_with_directory(
-            &self.library_dir,
-            RuntimeSettings::in_memory(Settings::default()),
-        );
-        // The core lists PDFs only for terminals that can draw them.
-        manager.supports_graphics = true;
-        manager
-    }
-
-    fn book(&self) -> MutexGuard<'_, Option<OpenBook>> {
-        self.book.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn pdf(&self) -> MutexGuard<'_, Option<pdf::OpenPdf>> {
-        self.pdf.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// The file on screen, whichever kind it is.
-    fn open_path(&self) -> Result<String, String> {
-        if let Some(book) = self.book().as_ref() {
-            return Ok(book.path.clone());
-        }
-        self.pdf()
-            .as_ref()
-            .map(|open| open.path.clone())
-            .ok_or_else(|| "No book is open".to_string())
-    }
-
-    fn library(&self) -> &Path {
-        Path::new(&self.library_dir)
-    }
-}
-
-fn absolute(cwd: &Path, target: &str) -> PathBuf {
-    let path = Path::new(target);
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        cwd.join(path)
-    }
-}
-
 #[derive(Serialize)]
 struct LaunchInfo {
-    library_dir: String,
     open_path: Option<String>,
     perf: bool,
     script: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
-struct BookDto {
-    path: String,
-    title: String,
-    format: &'static str,
+struct LibraryDto {
+    folders: Vec<String>,
+    books: Vec<shelf::Shelved>,
 }
 
 #[derive(Serialize)]
-struct BookDetails {
-    title: Option<String>,
-    author: Option<String>,
-    cover: bool,
-}
-
-#[derive(Clone, Serialize)]
-struct TocDto {
-    title: String,
-    chapter: Option<usize>,
-    anchor: Option<String>,
-    /// For an entry made from a heading: the chapter block it is in.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    node: Option<usize>,
-    children: Vec<TocDto>,
+struct AddedDto {
+    library: LibraryDto,
+    #[serde(flatten)]
+    added: shelf::Added,
 }
 
 #[derive(Serialize)]
@@ -507,7 +114,6 @@ struct BindingDto {
 #[tauri::command]
 fn launch_info(state: State<'_, AppState>) -> LaunchInfo {
     LaunchInfo {
-        library_dir: state.library_dir.clone(),
         open_path: state.open_path.clone(),
         perf: state.perf_out.is_some(),
         script: state.script.as_ref().and_then(|path| {
@@ -521,30 +127,129 @@ fn launch_info(state: State<'_, AppState>) -> LaunchInfo {
     }
 }
 
-#[tauri::command(async)]
-fn list_books(state: State<'_, AppState>) -> Vec<BookDto> {
-    state
-        .manager()
-        .get_books()
-        .into_iter()
-        .map(|b| BookDto {
-            path: b.path,
-            title: b.display_name,
-            format: match b.format {
-                BookFormat::Epub => "epub",
-                BookFormat::Html => "html",
-                BookFormat::Pdf => "pdf",
-                BookFormat::Djvu => "djvu",
-            },
-        })
-        .collect()
+fn library_dto(state: &AppState) -> LibraryDto {
+    let started = std::time::Instant::now();
+    let folders = state.library.folders();
+    let books = state.library.books();
+    log::info!(
+        "Listed {} books from {} folders in {:.1} ms",
+        books.len(),
+        folders.len(),
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    LibraryDto { folders, books }
 }
 
-fn is_paged(path: &str) -> bool {
-    matches!(
-        BookManager::detect_format(path),
-        Some(BookFormat::Pdf | BookFormat::Djvu)
-    )
+/// The shelf, looked through again: books put in its folders since show up.
+#[tauri::command]
+async fn library(app: AppHandle) -> Result<LibraryDto, String> {
+    blocking(app, |state| Ok(library_dto(state))).await
+}
+
+/// Puts folders and books on the shelf, as when they are dropped on the window.
+#[tauri::command]
+async fn add_to_library(app: AppHandle, paths: Vec<String>) -> Result<AddedDto, String> {
+    blocking(app, move |state| {
+        let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        let (added, books) = state.library.add(&paths)?;
+        Ok(AddedDto {
+            library: LibraryDto {
+                folders: state.library.folders(),
+                books,
+            },
+            added,
+        })
+    })
+    .await
+}
+
+/// Asks for folders, or for books, in the system's file chooser and puts
+/// them on the shelf. Nothing, if the chooser is closed.
+#[tauri::command]
+async fn choose_for_library(app: AppHandle, folders: bool) -> Result<Option<AddedDto>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let window = app.get_webview_window("main");
+    blocking(app.clone(), move |state| {
+        // A replay script cannot drive the system's chooser, which would
+        // come up on the user's screen: `chooser.txt` beside the script, a
+        // path on each line, stands for what was picked. Without it the
+        // chooser was closed.
+        if let Some(script) = &state.script {
+            let Ok(picked) = std::fs::read_to_string(script.with_file_name("chooser.txt")) else {
+                return Ok(None);
+            };
+            let paths: Vec<PathBuf> = picked
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(PathBuf::from)
+                .collect();
+            let (added, books) = state.library.add(&paths)?;
+            return Ok(Some(AddedDto {
+                library: LibraryDto {
+                    folders: state.library.folders(),
+                    books,
+                },
+                added,
+            }));
+        }
+        let mut dialog = app.dialog().file();
+        if let Some(window) = &window {
+            dialog = dialog.set_parent(window);
+        }
+        if let Ok(home) = app.path().home_dir() {
+            dialog = dialog.set_directory(home);
+        }
+        let chosen = if folders {
+            dialog
+                .set_title("Add folders to the library")
+                .blocking_pick_folders()
+        } else {
+            dialog
+                .set_title("Add books to the library")
+                .add_filter("Books", &["epub", "pdf", "djvu", "djv", "html", "htm"])
+                .blocking_pick_files()
+        };
+        let Some(chosen) = chosen else {
+            return Ok(None);
+        };
+        let paths: Vec<PathBuf> = chosen
+            .into_iter()
+            .filter_map(|path| {
+                path.into_path()
+                    .inspect_err(|e| log::error!("The file chooser gave no usable path: {e}"))
+                    .ok()
+            })
+            .collect();
+        let (added, books) = state.library.add(&paths)?;
+        Ok(Some(AddedDto {
+            library: LibraryDto {
+                folders: state.library.folders(),
+                books,
+            },
+            added,
+        }))
+    })
+    .await
+}
+
+/// Takes a book off the shelf. The file itself stays where it is.
+#[tauri::command]
+async fn remove_from_library(app: AppHandle, path: String) -> Result<LibraryDto, String> {
+    blocking(app, move |state| {
+        state.library.remove_book(&path)?;
+        Ok(library_dto(state))
+    })
+    .await
+}
+
+/// Takes a folder and its books off the shelf, leaving the files alone.
+#[tauri::command]
+async fn remove_library_folder(app: AppHandle, path: String) -> Result<LibraryDto, String> {
+    blocking(app, move |state| {
+        state.library.remove_folder(&path)?;
+        Ok(library_dto(state))
+    })
+    .await
 }
 
 /// Runs work that can take a while (reading a whole book, waiting for a
@@ -562,14 +267,122 @@ async fn blocking<T: Send + 'static>(
 /// The title and author a book declares about itself, for the library's covers.
 #[tauri::command]
 async fn book_details(app: AppHandle, path: String) -> Result<BookDetails, String> {
-    blocking(app, move |state| book_details_now(state, path)).await
+    let handle = app.clone();
+    blocking(app, move |state| book_details_cached(&handle, state, &path)).await
 }
 
-fn book_details_now(state: &AppState, path: String) -> Result<BookDetails, String> {
-    if is_paged(&path) {
-        let pdf = BookManager::detect_format(&path) == Some(BookFormat::Pdf);
+/// Fetches titles and authors for a batch of books, returning disk-cached
+/// metadata immediately and reading only uncached or modified books.
+#[tauri::command]
+async fn book_details_batch(
+    app: AppHandle,
+    paths: Vec<String>,
+) -> Result<HashMap<String, BookDetails>, String> {
+    let handle = app.clone();
+    blocking(app, move |state| {
+        let mut out = HashMap::with_capacity(paths.len());
+        let mut misses: Vec<(String, Option<FileStamp>)> = Vec::new();
+        {
+            let mut cache = state.details_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.ensure_loaded(&handle);
+            for path in paths {
+                let stamp = file_stamp(Path::new(&path));
+                if let Some((len, secs, nanos)) = stamp
+                    && let Some(hit) = cache.entries.get(&path)
+                    && hit.len == len
+                    && hit.modified_secs == secs
+                    && hit.modified_nanos == nanos
+                {
+                    out.insert(path, hit.details.clone());
+                } else {
+                    misses.push((path, stamp));
+                }
+            }
+        }
+        if misses.is_empty() {
+            return Ok(out);
+        }
+        let mut fresh: Vec<(String, Option<FileStamp>, BookDetails)> =
+            Vec::with_capacity(misses.len());
+        for (path, stamp) in misses {
+            let details = match book_details_now(state, &path) {
+                Ok(details) => details,
+                Err(e) => {
+                    log::warn!("No details for {path}: {e}");
+                    BookDetails {
+                        title: None,
+                        author: None,
+                        cover: false,
+                    }
+                }
+            };
+            out.insert(path.clone(), details.clone());
+            fresh.push((path, stamp, details));
+        }
+        let mut cache = state.details_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dirty = false;
+        for (path, stamp, details) in fresh {
+            if let Some((len, modified_secs, modified_nanos)) = stamp {
+                cache.entries.insert(
+                    path,
+                    CachedDetails {
+                        len,
+                        modified_secs,
+                        modified_nanos,
+                        details,
+                    },
+                );
+                dirty = true;
+            }
+        }
+        if dirty {
+            cache.save(&handle);
+        }
+        Ok(out)
+    })
+    .await
+}
+
+fn book_details_cached(
+    app: &AppHandle,
+    state: &AppState,
+    path: &str,
+) -> Result<BookDetails, String> {
+    let stamp = file_stamp(Path::new(path));
+    if let Some((len, secs, nanos)) = stamp {
+        let mut cache = state.details_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.ensure_loaded(app);
+        if let Some(hit) = cache.entries.get(path)
+            && hit.len == len
+            && hit.modified_secs == secs
+            && hit.modified_nanos == nanos
+        {
+            return Ok(hit.details.clone());
+        }
+    }
+    let details = book_details_now(state, path)?;
+    if let Some((len, modified_secs, modified_nanos)) = stamp {
+        let mut cache = state.details_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.ensure_loaded(app);
+        cache.entries.insert(
+            path.to_string(),
+            CachedDetails {
+                len,
+                modified_secs,
+                modified_nanos,
+                details: details.clone(),
+            },
+        );
+        cache.save(app);
+    }
+    Ok(details)
+}
+
+fn book_details_now(state: &AppState, path: &str) -> Result<BookDetails, String> {
+    if is_paged(path) {
+        let pdf = BookManager::detect_format(path) == Some(BookFormat::Pdf);
         let doc = pdf
-            .then(|| mupdf::Document::open(&path))
+            .then(|| mupdf::Document::open(path))
             .transpose()
             .map_err(|e| format!("Failed to open {path}: {e}"))?;
         let field = |name| {
@@ -581,10 +394,10 @@ fn book_details_now(state: &AppState, path: String) -> Result<BookDetails, Strin
         return Ok(BookDetails {
             title: field(mupdf::MetadataName::Title),
             author: field(mupdf::MetadataName::Author),
-            cover: pdf,
+            cover: true,
         });
     }
-    let doc = state.manager().load_epub(&path)?;
+    let doc = state.manager().load_epub(path)?;
     Ok(BookDetails {
         title: doc.mdata("title").map(|m| m.value.clone()),
         author: doc.mdata("creator").map(|m| m.value.clone()),
@@ -609,12 +422,11 @@ fn open_book_now(
     paper: i32,
     ink: i32,
 ) -> Result<BookMeta, String> {
+    let seq = state.open_seq.fetch_add(1, Ordering::SeqCst) + 1;
     if is_paged(&path) {
-        return open_pdf(app, state, path, paper, ink);
+        return open_pdf(app, state, path, paper, ink, seq);
     }
-    let meta = open_epub(state, path)?;
-    *state.pdf() = None;
-    Ok(meta)
+    open_epub(state, path, seq)
 }
 
 fn pdf_toc(entries: &[bookokrat::pdf::TocEntry], open: &pdf::OpenPdf) -> Vec<TocDto> {
@@ -650,23 +462,29 @@ fn open_pdf(
     path: String,
     paper: i32,
     ink: i32,
+    seq: u64,
 ) -> Result<BookMeta, String> {
-    let left = place::restore_paged(state.library(), &path);
+    let left = place::restore_paged(&state.home_of(&path), &path);
     let look = pdf::Look {
         themed: left.themed.unwrap_or(true),
         tint_images: left.tint_images.unwrap_or(true),
         paper,
         ink,
     };
+    let opening = new_opening();
+    let reload_opening = opening.clone();
+    let forward_opening = opening.clone();
     let reload_app = app.clone();
     let open = pdf::OpenPdf::open(
         &path,
-        new_opening(),
+        opening,
         look,
         move |reloaded| {
             let state = reload_app.state::<AppState>();
             let mut guard = state.pdf();
-            let Some(open) = guard.as_mut() else { return };
+            let Some(open) = guard.as_mut().filter(|o| o.opening == reload_opening) else {
+                return;
+            };
             open.reloaded(reloaded);
             let now = ReloadedDto {
                 pages: open.pages.clone(),
@@ -682,6 +500,7 @@ fn open_pdf(
                 .state::<AppState>()
                 .pdf()
                 .as_ref()
+                .filter(|o| o.opening == forward_opening)
                 .and_then(|open| open.forward(&file, line));
             let found = SourceLine { file, line, target };
             if let Err(e) = app.emit("synctex-forward", found) {
@@ -697,7 +516,7 @@ fn open_pdf(
         author: open.author.clone(),
         language: None,
         chapter_count: open.pages.len(),
-        cover: !open.is_djvu(),
+        cover: true,
         toc: pdf_toc(&open.toc, &open),
         place: None,
         pdf: Some(PdfMeta {
@@ -713,9 +532,12 @@ fn open_pdf(
             djvu: open.is_djvu(),
         }),
     };
-    place::set_reading(Some(&meta.path));
-    *state.book() = None;
-    *state.pdf() = Some(open);
+    let _transition = state.open_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if state.open_seq.load(Ordering::SeqCst) == seq {
+        place::set_reading(Some(&meta.path));
+        *state.book() = None;
+        *state.pdf() = Some(open);
+    }
     Ok(meta)
 }
 
@@ -734,7 +556,7 @@ struct SourceLine {
     target: Option<pdf::Spot>,
 }
 
-fn open_epub(state: &AppState, path: String) -> Result<BookMeta, String> {
+fn open_epub(state: &AppState, path: String, seq: u64) -> Result<BookMeta, String> {
     let mut doc = state.manager().load_epub(&path)?;
     let toc_items = TocParser::parse_toc_structure(&mut doc);
     let mut entries = Vec::new();
@@ -757,7 +579,7 @@ fn open_epub(state: &AppState, path: String) -> Result<BookMeta, String> {
         .unwrap_or_else(|| file_stem(&path));
     let author = doc.mdata("creator").map(|m| m.value.clone());
     let language = doc.mdata("language").map(|m| m.value.clone());
-    let left_at = place::restore(Path::new(&state.library_dir), &path, &doc).or_else(|| {
+    let left_at = place::restore(&state.home_of(&path), &path, &doc).or_else(|| {
         Some(place::Place {
             chapter: reading_start(&mut doc),
             node: 0,
@@ -830,8 +652,12 @@ fn open_epub(state: &AppState, path: String) -> Result<BookMeta, String> {
         }),
         pdf: None,
     };
-    place::set_reading(Some(&meta.path));
-    *state.book() = Some(book);
+    let _transition = state.open_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if state.open_seq.load(Ordering::SeqCst) == seq {
+        place::set_reading(Some(&meta.path));
+        *state.pdf() = None;
+        *state.book() = Some(book);
+    }
     Ok(meta)
 }
 
@@ -882,36 +708,39 @@ fn load_chapter_now(state: &AppState, index: usize) -> Result<ChapterDto, String
 
 /// Records where the reader is in the open book. `progress` is how far
 /// through the whole book that is, from 0 to 1.
-#[tauri::command(async)]
-fn save_place(
-    state: State<'_, AppState>,
-    place: place::Place,
-    progress: f32,
-) -> Result<(), String> {
-    let mut guard = state.book();
-    let book = guard.as_mut().ok_or("No book is open")?;
-    let place = book.place_by_file(place)?;
-    let facts = place::BookFacts {
-        path: &book.path,
-        title: &book.title,
-        author: book.author.as_deref(),
-        chapter_count: book.doc.get_num_chapters(),
-    };
-    place::remember(
-        Path::new(&state.library_dir),
-        &facts,
-        &book.doc,
-        place,
-        progress,
-    )
+#[tauri::command]
+async fn save_place(app: AppHandle, place: place::Place, progress: f32) -> Result<(), String> {
+    blocking(app, move |state| {
+        let mut guard = state.book();
+        let book = guard.as_mut().ok_or("No book is open")?;
+        let place = book.place_by_file(place)?;
+        let facts = place::BookFacts {
+            path: &book.path,
+            title: &book.title,
+            author: book.author.as_deref(),
+            chapter_count: book.doc.get_num_chapters(),
+        };
+        place::remember(
+            &state.home_of(&book.path),
+            &facts,
+            &book.doc,
+            place,
+            progress,
+        )
+    })
+    .await
 }
 
 /// Records whether the open book is on screen, so the next start returns to
 /// it, or to the library if that is where the reader went.
-#[tauri::command(async)]
-fn set_reading(state: State<'_, AppState>, reading: bool) {
-    let path = state.open_path().ok().filter(|_| reading);
-    place::set_reading(path.as_deref());
+#[tauri::command]
+async fn set_reading(app: AppHandle, reading: bool) -> Result<(), String> {
+    blocking(app, move |state| {
+        let path = state.open_path().ok().filter(|_| reading);
+        place::set_reading(path.as_deref());
+        Ok(())
+    })
+    .await
 }
 
 /// A highlight or note as the reader draws it: in one of its chapters, with
@@ -935,7 +764,7 @@ struct AnnotationDto {
 fn paged_annotation_dtos(state: &AppState) -> Result<Vec<AnnotationDto>, String> {
     let guard = state.pdf();
     let open = guard.as_ref().ok_or("No book is open")?;
-    let dir = place::comments_dir(state.library(), &open.path)?;
+    let dir = place::comments_dir(&state.home_of(&open.path), &open.path)?;
     let store = notes::load(&open.path, &dir)?;
     Ok(notes::list_paged(&store)
         .into_iter()
@@ -973,7 +802,7 @@ fn annotation_dtos(state: &AppState) -> Result<Vec<AnnotationDto>, String> {
     }
     let mut guard = state.book();
     let book = guard.as_mut().ok_or("No book is open")?;
-    let dir = place::comments_dir(Path::new(&state.library_dir), &book.path)?;
+    let dir = place::comments_dir(&state.home_of(&book.path), &book.path)?;
     let store = notes::load(&book.path, &dir)?;
     let mut out = Vec::new();
     for annotation in notes::list(&store) {
@@ -1010,9 +839,9 @@ fn annotation_dtos(state: &AppState) -> Result<Vec<AnnotationDto>, String> {
 }
 
 /// Every highlight and note in the open book.
-#[tauri::command(async)]
-fn annotations(state: State<'_, AppState>) -> Result<Vec<AnnotationDto>, String> {
-    annotation_dtos(&state)
+#[tauri::command]
+async fn annotations(app: AppHandle) -> Result<Vec<AnnotationDto>, String> {
+    blocking(app, |state| notes::with_lock(|| annotation_dtos(state))).await
 }
 
 /// The share of a new highlight or note that lies in one of a chapter's
@@ -1027,117 +856,137 @@ struct PieceDto {
 /// text in one of the reader's chapters. A chapter can be several files and
 /// an annotation only one, so a selection comes as a piece for each file it
 /// runs through, and each piece becomes an annotation of its own.
-#[tauri::command(async)]
-fn add_annotation(
-    state: State<'_, AppState>,
+#[tauri::command]
+async fn add_annotation(
+    app: AppHandle,
     chapter: usize,
     pieces: Vec<PieceDto>,
     color: Option<HighlightColor>,
     text: String,
 ) -> Result<Vec<AnnotationDto>, String> {
-    {
-        let mut guard = state.book();
-        let book = guard.as_mut().ok_or("No book is open")?;
-        let starts = book.part_starts(chapter)?;
-        let part_of = |node: usize| starts.iter().rposition(|start| *start <= node).unwrap_or(0);
-        let mut filed = Vec::with_capacity(pieces.len());
-        for piece in pieces {
-            let Some(part) = piece.slices.first().map(|slice| part_of(slice.node)) else {
-                continue;
-            };
-            if piece.slices.iter().any(|slice| part_of(slice.node) != part) {
-                return Err("A piece of the selection lies in more than one file".to_string());
+    blocking(app, move |state| {
+        notes::with_lock(|| {
+            {
+                let mut guard = state.book();
+                let book = guard.as_mut().ok_or("No book is open")?;
+                let starts = book.part_starts(chapter)?;
+                let part_of = |node: usize| starts.iter().rposition(|start| *start <= node).unwrap_or(0);
+                let mut filed = Vec::with_capacity(pieces.len());
+                for piece in pieces {
+                    let Some(part) = piece.slices.first().map(|slice| part_of(slice.node)) else {
+                        continue;
+                    };
+                    if piece.slices.iter().any(|slice| part_of(slice.node) != part) {
+                        return Err("A piece of the selection lies in more than one file".to_string());
+                    }
+                    filed.push(notes::Piece {
+                        href: book.href_of(book.chapters[chapter][part]),
+                        slices: piece
+                            .slices
+                            .into_iter()
+                            .map(|slice| notes::Slice {
+                                node: slice.node - starts[part],
+                                ..slice
+                            })
+                            .collect(),
+                        quote: piece.quote,
+                    });
+                }
+                let dir = place::comments_dir(&state.home_of(&book.path), &book.path)?;
+                let mut store = notes::load(&book.path, &dir)?;
+                notes::add(&mut store, filed, color, text)?;
             }
-            filed.push(notes::Piece {
-                href: book.href_of(book.chapters[chapter][part]),
-                slices: piece
-                    .slices
-                    .into_iter()
-                    .map(|slice| notes::Slice {
-                        node: slice.node - starts[part],
-                        ..slice
-                    })
-                    .collect(),
-                quote: piece.quote,
-            });
-        }
-        let dir = place::comments_dir(Path::new(&state.library_dir), &book.path)?;
-        let mut store = notes::load(&book.path, &dir)?;
-        notes::add(&mut store, filed, color, text)?;
-    }
-    annotation_dtos(&state)
+            annotation_dtos(state)
+        })
+    })
+    .await
 }
 
 /// Adds a highlight or a note over boxes on a page of a PDF, given as
 /// fractions of the page's width and height.
-#[tauri::command(async)]
-fn add_page_annotation(
-    state: State<'_, AppState>,
+#[tauri::command]
+async fn add_page_annotation(
+    app: AppHandle,
     page: usize,
     rects: Vec<[f32; 4]>,
     color: Option<HighlightColor>,
     text: String,
     quote: Option<String>,
 ) -> Result<Vec<AnnotationDto>, String> {
-    {
-        let guard = state.pdf();
-        let open = guard.as_ref().ok_or("No document is open")?;
-        let (width, height) = *open
-            .pages
-            .get(page)
-            .ok_or_else(|| format!("The document has no page {}", page + 1))?;
-        let rects = rects
-            .iter()
-            .map(|[x0, y0, x1, y1]| bookokrat::comments::PdfSelectionRect {
-                page,
-                topleft_x: (x0 * width).round().max(0.0) as u32,
-                topleft_y: (y0 * height).round().max(0.0) as u32,
-                bottomright_x: (x1 * width).round().max(0.0) as u32,
-                bottomright_y: (y1 * height).round().max(0.0) as u32,
-            })
-            .filter(|r| r.bottomright_x > r.topleft_x && r.bottomright_y > r.topleft_y)
-            .collect();
-        let dir = place::comments_dir(state.library(), &open.path)?;
-        let mut store = notes::load(&open.path, &dir)?;
-        let name = notes::paged_name(&store)
-            .or_else(|| place::book_key(state.library(), &open.path))
-            .unwrap_or_else(|| open.path.clone());
-        notes::add_paged(&mut store, &name, page, rects, color, text, quote)?;
-    }
-    annotation_dtos(&state)
+    blocking(app, move |state| {
+        notes::with_lock(|| {
+            {
+                let guard = state.pdf();
+                let open = guard.as_ref().ok_or("No document is open")?;
+                let (width, height) = *open
+                    .pages
+                    .get(page)
+                    .ok_or_else(|| format!("The document has no page {}", page + 1))?;
+                let rects = rects
+                    .iter()
+                    .map(|[x0, y0, x1, y1]| bookokrat::comments::PdfSelectionRect {
+                        page,
+                        topleft_x: (x0 * width).round().max(0.0) as u32,
+                        topleft_y: (y0 * height).round().max(0.0) as u32,
+                        bottomright_x: (x1 * width).round().max(0.0) as u32,
+                        bottomright_y: (y1 * height).round().max(0.0) as u32,
+                    })
+                    .filter(|r| r.bottomright_x > r.topleft_x && r.bottomright_y > r.topleft_y)
+                    .collect();
+                let dir = place::comments_dir(&state.home_of(&open.path), &open.path)?;
+                let mut store = notes::load(&open.path, &dir)?;
+                let name = notes::paged_name(&store)
+                    .or_else(|| place::book_key(&state.home_of(&open.path), &open.path))
+                    .unwrap_or_else(|| open.path.clone());
+                notes::add_paged(&mut store, &name, page, rects, color, text, quote)?;
+            }
+            annotation_dtos(state)
+        })
+    })
+    .await
 }
 
 /// Changes a note's text or a highlight's colour.
-#[tauri::command(async)]
-fn edit_annotation(
-    state: State<'_, AppState>,
+#[tauri::command]
+async fn edit_annotation(
+    app: AppHandle,
     id: String,
     text: Option<String>,
     color: Option<HighlightColor>,
 ) -> Result<Vec<AnnotationDto>, String> {
-    {
-        let path = state.open_path()?;
-        let dir = place::comments_dir(state.library(), &path)?;
-        let mut store = notes::load(&path, &dir)?;
-        if let Some(text) = text {
-            notes::set_text(&mut store, &id, text)?;
-        }
-        if let Some(color) = color {
-            notes::set_color(&mut store, &id, color)?;
-        }
-    }
-    annotation_dtos(&state)
+    blocking(app, move |state| {
+        notes::with_lock(|| {
+            {
+                let path = state.open_path()?;
+                let dir = place::comments_dir(&state.home_of(&path), &path)?;
+                let mut store = notes::load(&path, &dir)?;
+                if let Some(text) = text {
+                    notes::set_text(&mut store, &id, text)?;
+                }
+                if let Some(color) = color {
+                    notes::set_color(&mut store, &id, color)?;
+                }
+            }
+            annotation_dtos(state)
+        })
+    })
+    .await
 }
 
-#[tauri::command(async)]
-fn delete_annotation(state: State<'_, AppState>, id: String) -> Result<Vec<AnnotationDto>, String> {
-    {
-        let path = state.open_path()?;
-        let dir = place::comments_dir(state.library(), &path)?;
-        let mut store = notes::load(&path, &dir)?;
-        notes::delete(&mut store, &id)?;
-    }
-    annotation_dtos(&state)
+#[tauri::command]
+async fn delete_annotation(app: AppHandle, id: String) -> Result<Vec<AnnotationDto>, String> {
+    blocking(app, move |state| {
+        notes::with_lock(|| {
+            {
+                let path = state.open_path()?;
+                let dir = place::comments_dir(&state.home_of(&path), &path)?;
+                let mut store = notes::load(&path, &dir)?;
+                notes::delete(&mut store, &id)?;
+            }
+            annotation_dtos(state)
+        })
+    })
+    .await
 }
 
 /// A mark as the reader shows it. One in the open book carries its place
@@ -1158,9 +1007,8 @@ fn mark_dtos(state: &AppState) -> Result<Vec<MarkDto>, String> {
     let open_path = state.open_path()?;
     let mut guard = state.book();
     let mut book = guard.as_mut();
-    let library = Path::new(&state.library_dir);
     let mut out = Vec::new();
-    let local = place::local_marks(library, &open_path)
+    let local = place::local_marks(&state.home_of(&open_path), &open_path)
         .into_iter()
         .map(|mark| (mark, true));
     let global = place::global_marks().into_iter().map(|mark| (mark, false));
@@ -1225,17 +1073,17 @@ fn mark_dtos(state: &AppState) -> Result<Vec<MarkDto>, String> {
 }
 
 /// The open book's marks and the marks shared by all libraries.
-#[tauri::command(async)]
-fn marks(state: State<'_, AppState>) -> Result<Vec<MarkDto>, String> {
-    mark_dtos(&state)
+#[tauri::command]
+async fn marks(app: AppHandle) -> Result<Vec<MarkDto>, String> {
+    blocking(app, mark_dtos).await
 }
 
 /// Sets a mark at a place in the open book: `a` to `z` belong to the book,
 /// `A` to `Z` are shared by every library.
-#[tauri::command(async)]
+#[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn set_mark(
-    state: State<'_, AppState>,
+async fn set_mark(
+    app: AppHandle,
     letter: char,
     place: place::Place,
     offset: Option<usize>,
@@ -1243,82 +1091,101 @@ fn set_mark(
     chapter_title: Option<String>,
     progress: f32,
 ) -> Result<Vec<MarkDto>, String> {
-    {
-        let mut guard = state.book();
-        let book = guard.as_mut().ok_or("No book is open")?;
-        let by_file = book.place_by_file(place)?;
-        let mark = MarkLocation::Epub {
-            path: book.path.clone(),
-            chapter: by_file.chapter,
-            node: by_file.node,
-            node_offset: offset,
-            snippet,
-            chapter_title,
-        };
-        if letter.is_ascii_lowercase() {
-            // A book's own marks live in its bookmark, which this makes
-            // sure exists.
-            let facts = place::BookFacts {
-                path: &book.path,
-                title: &book.title,
-                author: book.author.as_deref(),
-                chapter_count: book.doc.get_num_chapters(),
+    let _ = progress;
+    blocking(app, move |state| {
+        {
+            let mut guard = state.book();
+            let book = guard.as_mut().ok_or("No book is open")?;
+            let by_file = book.place_by_file(place)?;
+            let mark = MarkLocation::Epub {
+                path: book.path.clone(),
+                chapter: by_file.chapter,
+                node: by_file.node,
+                node_offset: offset,
+                snippet,
+                chapter_title,
             };
-            let library = Path::new(&state.library_dir);
-            place::remember(library, &facts, &book.doc, by_file, progress)?;
-            place::set_local_mark(library, &book.path, letter, Some(&mark))?;
-        } else if letter.is_ascii_uppercase() {
-            place::set_global_mark(letter, Some(mark))?;
-        } else {
-            return Err(format!("{letter} cannot name a mark; use a letter"));
+            if letter.is_ascii_lowercase() {
+                let facts = place::BookFacts {
+                    path: &book.path,
+                    title: &book.title,
+                    author: book.author.as_deref(),
+                    chapter_count: book.doc.get_num_chapters(),
+                };
+                let library = state.home_of(&book.path);
+                place::set_local_mark(&library, &book.path, Some(&facts), letter, Some(&mark))?;
+            } else if letter.is_ascii_uppercase() {
+                place::set_global_mark(letter, Some(mark))?;
+            } else {
+                return Err(format!("{letter} cannot name a mark; use a letter"));
+            }
         }
-    }
-    mark_dtos(&state)
+        mark_dtos(state)
+    })
+    .await
 }
 
 /// Sets a mark on a page of the open PDF, at one of its lines if given.
-#[tauri::command(async)]
-fn set_page_mark(
-    state: State<'_, AppState>,
+#[tauri::command]
+async fn set_page_mark(
+    app: AppHandle,
     letter: char,
     page: usize,
     line: Option<usize>,
     snippet: Option<String>,
     offset: f32,
 ) -> Result<Vec<MarkDto>, String> {
-    {
-        let guard = state.pdf();
-        let open = guard.as_ref().ok_or("No document is open")?;
-        let mark = MarkLocation::Pdf {
-            path: open.path.clone(),
-            page,
-            scroll_offset: 0,
-            snippet,
-            line_idx: line,
-        };
-        if letter.is_ascii_lowercase() {
-            remember_page(&state, open, page, offset, None, None)?;
-            place::set_local_mark(state.library(), &open.path, letter, Some(&mark))?;
-        } else if letter.is_ascii_uppercase() {
-            place::set_global_mark(letter, Some(mark))?;
-        } else {
-            return Err(format!("{letter} cannot name a mark; use a letter"));
+    let _ = offset;
+    blocking(app, move |state| {
+        {
+            let guard = state.pdf();
+            let open = guard.as_ref().ok_or("No document is open")?;
+            let mark = MarkLocation::Pdf {
+                path: open.path.clone(),
+                page,
+                scroll_offset: 0,
+                snippet,
+                line_idx: line,
+            };
+            if letter.is_ascii_lowercase() {
+                let facts = place::BookFacts {
+                    path: &open.path,
+                    title: &open.title,
+                    author: open.author.as_deref(),
+                    chapter_count: open.pages.len(),
+                };
+                place::set_local_mark(
+                    &state.home_of(&open.path),
+                    &open.path,
+                    Some(&facts),
+                    letter,
+                    Some(&mark),
+                )?;
+            } else if letter.is_ascii_uppercase() {
+                place::set_global_mark(letter, Some(mark))?;
+            } else {
+                return Err(format!("{letter} cannot name a mark; use a letter"));
+            }
         }
-    }
-    mark_dtos(&state)
+        mark_dtos(state)
+    })
+    .await
 }
 
-#[tauri::command(async)]
-fn delete_mark(state: State<'_, AppState>, letter: char) -> Result<Vec<MarkDto>, String> {
-    {
-        let path = state.open_path()?;
-        if letter.is_ascii_lowercase() {
-            place::set_local_mark(Path::new(&state.library_dir), &path, letter, None)?;
-        } else {
-            place::set_global_mark(letter, None)?;
+#[tauri::command]
+async fn delete_mark(app: AppHandle, letter: char) -> Result<Vec<MarkDto>, String> {
+    blocking(app, move |state| {
+        {
+            let path = state.open_path()?;
+            if letter.is_ascii_lowercase() {
+                place::set_local_mark(&state.home_of(&path), &path, None, letter, None)?;
+            } else {
+                place::set_global_mark(letter, None)?;
+            }
         }
-    }
-    mark_dtos(&state)
+        mark_dtos(state)
+    })
+    .await
 }
 
 fn remember_page(
@@ -1341,21 +1208,24 @@ fn remember_page(
         themed,
         tint_images,
     };
-    place::remember_paged(state.library(), &facts, &place)
+    place::remember_paged(&state.home_of(facts.path), &facts, &place)
 }
 
 /// Records the page the open PDF is at and how its pages are coloured.
-#[tauri::command(async)]
-fn save_page_place(
-    state: State<'_, AppState>,
+#[tauri::command]
+async fn save_page_place(
+    app: AppHandle,
     page: usize,
     offset: f32,
     themed: bool,
     tint_images: bool,
 ) -> Result<(), String> {
-    let guard = state.pdf();
-    let open = guard.as_ref().ok_or("No document is open")?;
-    remember_page(&state, open, page, offset, Some(themed), Some(tint_images))
+    blocking(app, move |state| {
+        let guard = state.pdf();
+        let open = guard.as_ref().ok_or("No document is open")?;
+        remember_page(state, open, page, offset, Some(themed), Some(tint_images))
+    })
+    .await
 }
 
 fn pdf_handle(state: &AppState) -> Result<pdf::Handle, String> {
@@ -1366,15 +1236,21 @@ fn pdf_handle(state: &AppState) -> Result<pdf::Handle, String> {
         .ok_or_else(|| "No document is open".to_string())
 }
 
-/// The text and links of a page, laid out as it is drawn `width` pixels wide.
+/// The text and links of a page, extracted directly in normalized `0..1`
+/// coordinates without forcing a raster render.
 #[tauri::command]
 async fn pdf_layer(app: AppHandle, page: usize, width: u16) -> Result<pdf::PageLayer, String> {
-    blocking(app, move |state| pdf_layer_now(state, page, width)).await
+    let _ = width;
+    blocking(app, move |state| pdf_layer_now(state, page)).await
 }
 
-fn pdf_layer_now(state: &AppState, page: usize, width: u16) -> Result<pdf::PageLayer, String> {
-    let handle = pdf_handle(state)?;
-    Ok(pdf::layer(&*handle.page(page, width)?))
+fn pdf_layer_now(state: &AppState, page: usize) -> Result<pdf::PageLayer, String> {
+    let path = state
+        .pdf()
+        .as_ref()
+        .map(|open| open.path.clone())
+        .ok_or_else(|| "No document is open".to_string())?;
+    pdf::extract_page_layer(Path::new(&path), page)
 }
 
 #[tauri::command(async)]
@@ -1402,6 +1278,7 @@ async fn pdf_find_pages(app: AppHandle, query: String) -> Result<Vec<usize>, Str
 }
 
 fn pdf_find_pages_now(state: &AppState, query: String) -> Result<Vec<usize>, String> {
+    let _index_guard = state.indexing.lock().unwrap_or_else(|e| e.into_inner());
     let source = {
         let guard = state.pdf();
         let open = guard.as_ref().ok_or("No document is open")?;
@@ -1410,11 +1287,15 @@ fn pdf_find_pages_now(state: &AppState, query: String) -> Result<Vec<usize>, Str
         }
         open.text_source()
     };
-    // Read with the document free, so its pages keep being drawn meanwhile.
-    let folded = source.folded();
+    // Read once with the document free, building both `/` text and the search
+    // index so whole-document search never has to re-parse the PDF.
+    let lines = source.lines();
+    let folded = source.folded_from(&lines);
+    let index = search::Index::of_pages(lines);
     let mut guard = state.pdf();
     let open = guard.as_mut().ok_or("No document is open")?;
     open.keep_folded(&source, folded);
+    open.keep_index(&source, index);
     Ok(open.pages_with(&query).unwrap_or_default())
 }
 
@@ -1430,61 +1311,58 @@ fn pdf_page_text_now(state: &AppState, page: usize) -> Result<String, String> {
 
 /// Opens the TeX source for a point in the open PDF, in the editor that
 /// `synctex_editor` in config.yaml names. Returns a line for the status bar.
-#[tauri::command(async)]
-fn synctex_inverse(state: State<'_, AppState>, spot: pdf::Spot) -> Result<String, String> {
-    let (file, line) = {
-        let guard = state.pdf();
-        let open = guard.as_ref().ok_or("No document is open")?;
-        if open.synctex.is_none() {
-            return Err("This document has no SyncTeX data beside it".to_string());
-        }
-        let (file, line) = open
-            .inverse(spot)
-            .ok_or("SyncTeX found no source for that place")?;
-        // The data may name the source as it was on the machine that ran TeX.
-        let beside = Path::new(&open.path)
-            .parent()
-            .zip(Path::new(&file).file_name())
-            .map(|(dir, name)| dir.join(name));
-        let file = match beside {
-            Some(beside) if !Path::new(&file).exists() && beside.exists() => {
-                beside.to_string_lossy().into_owned()
+#[tauri::command]
+async fn synctex_inverse(app: AppHandle, spot: pdf::Spot) -> Result<String, String> {
+    blocking(app, move |state| {
+        let (file, line) = {
+            let guard = state.pdf();
+            let open = guard.as_ref().ok_or("No document is open")?;
+            if open.synctex.is_none() {
+                return Err("This document has no SyncTeX data beside it".to_string());
             }
-            _ => file,
+            let (file, line) = open
+                .inverse(spot)
+                .ok_or("SyncTeX found no source for that place")?;
+            // The data may name the source as it was on the machine that ran TeX.
+            let beside = Path::new(&open.path)
+                .parent()
+                .zip(Path::new(&file).file_name())
+                .map(|(dir, name)| dir.join(name));
+            let file = match beside {
+                Some(beside) if !Path::new(&file).exists() && beside.exists() => {
+                    beside.to_string_lossy().into_owned()
+                }
+                _ => file,
+            };
+            (file, line)
         };
-        (file, line)
-    };
-    let name = file_name(&file);
-    let Some(editor) = prefs::synctex_editor() else {
-        return Ok(format!(
-            "SyncTeX: {name}:{line} (set synctex_editor in config.yaml to open it)"
-        ));
-    };
-    if state.script.is_some() {
-        return Ok(format!("SyncTeX: {name}:{line}"));
-    }
-    let command = bookokrat::system_command::fill_placeholder(
-        &editor
-            .replace("{line}", &line.to_string())
-            .replace("{column}", "0"),
-        "{file}",
-        &file,
-    );
-    let child = bookokrat::system_command::shell_command(&command)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Failed to run {command}: {e}"))?;
-    bookokrat::system_command::reap_in_background(child);
-    Ok(format!("SyncTeX: {name}:{line}"))
-}
-
-fn file_name(path: &str) -> String {
-    Path::new(path)
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.to_string())
+        let file = sanitize_synctex_file(&file)?;
+        let name = file_name(&file);
+        let Some(editor) = prefs::synctex_editor() else {
+            return Ok(format!(
+                "SyncTeX: {name}:{line} (set synctex_editor in config.yaml to open it)"
+            ));
+        };
+        if state.script.is_some() {
+            return Ok(format!("SyncTeX: {name}:{line}"));
+        }
+        let command = bookokrat::system_command::fill_placeholder(
+            &editor
+                .replace("{line}", &line.to_string())
+                .replace("{column}", "0"),
+            "{file}",
+            &file,
+        );
+        let child = bookokrat::system_command::shell_command(&command)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to run {command}: {e}"))?;
+        bookokrat::system_command::reap_in_background(child);
+        Ok(format!("SyncTeX: {name}:{line}"))
+    })
+    .await
 }
 
 /// Searches the whole of the open book or document.
@@ -1494,6 +1372,7 @@ async fn search_book(app: AppHandle, query: String) -> Result<Vec<search::Hit>, 
 }
 
 fn search_book_now(state: &AppState, query: String) -> Result<Vec<search::Hit>, String> {
+    let _index_guard = state.indexing.lock().unwrap_or_else(|e| e.into_inner());
     let source = match state.pdf().as_ref() {
         Some(open) => match open.search(&query) {
             Some(hits) => return Ok(hits),
@@ -1502,14 +1381,19 @@ fn search_book_now(state: &AppState, query: String) -> Result<Vec<search::Hit>, 
         None => None,
     };
     if let Some(source) = source {
-        // Read with the document free, so its pages keep being drawn meanwhile.
-        let index = search::Index::of_pages(source.lines());
+        // Read once with the document free, building both the search index and
+        // the folded text used by `/` so neither parses the PDF a second time.
+        let lines = source.lines();
+        let folded = source.folded_from(&lines);
+        let index = search::Index::of_pages(lines);
         let hits = source.search(&index, &query);
         if let Some(open) = state.pdf().as_mut() {
+            open.keep_folded(&source, folded);
             open.keep_index(&source, index);
         }
         return Ok(hits);
     }
+    drop(_index_guard);
     read_book_text(state)?;
     let guard = state.book();
     let book = guard.as_ref().ok_or("No book is open")?;
@@ -1521,9 +1405,10 @@ fn search_book_now(state: &AppState, query: String) -> Result<Vec<search::Hit>, 
 }
 
 /// Reads the open book's text for search and statistics, the first time
-/// either needs it. The reading goes through a second opening of the file,
-/// so the book stays free for chapters and pictures to load meanwhile.
+/// either needs it. Single-flight locked so concurrent search/stats requests
+/// never parse the entire book in parallel.
 fn read_book_text(state: &AppState) -> Result<(), String> {
+    let _index_guard = state.indexing.lock().unwrap_or_else(|e| e.into_inner());
     let (path, opening) = {
         let guard = state.book();
         let book = guard.as_ref().ok_or("No book is open")?;
@@ -1677,7 +1562,7 @@ fn export_notes_now(state: &AppState, chapter: usize) -> Result<String, String> 
     use bookokrat::widget::comments_viewer::CommentsViewer;
 
     let path = state.open_path()?;
-    let dir = place::comments_dir(state.library(), &path)?;
+    let dir = place::comments_dir(&state.home_of(&path), &path)?;
     let store = notes::load(&path, &dir)?;
     if store.get_all_comments().is_empty() {
         return Err("There are no highlights or notes to export".to_string());
@@ -1710,7 +1595,7 @@ fn export_notes_now(state: &AppState, chapter: usize) -> Result<String, String> 
         Some(script) => script.parent().map(Path::to_path_buf),
         None => Path::new(&path).parent().map(Path::to_path_buf),
     }
-    .unwrap_or_else(|| state.library().to_path_buf());
+    .unwrap_or_else(|| state.home_of(&path));
     // Named as the terminal app names its exports.
     let words: Vec<String> = title
         .split(|c: char| !c.is_alphanumeric())
@@ -1723,150 +1608,207 @@ fn export_notes_now(state: &AppState, chapter: usize) -> Result<String, String> 
         format!("{}_comments.md", words.join("-"))
     };
     let out = folder.join(name);
-    std::fs::write(&out, markdown).map_err(|e| format!("Failed to write {out:?}: {e}"))?;
+    place::write_whole(&out, &markdown)?;
     Ok(out.to_string_lossy().into_owned())
 }
 
 /// Opens the book in the system's own viewer, at the chapter on screen.
-#[tauri::command(async)]
-fn open_in_viewer(state: State<'_, AppState>, chapter: usize) -> Result<(), String> {
-    let (path, spine) = match state.book().as_ref() {
-        Some(book) => (
-            book.path.clone(),
-            book.chapters
-                .get(chapter)
-                .and_then(|parts| parts.first().copied())
-                .unwrap_or(0),
-        ),
-        None => (state.open_path()?, 0),
-    };
-    // A viewer opened by an automated check would land on the user's screen.
-    if let Some(script) = &state.script {
-        let out = script.with_file_name("opened.txt");
-        return std::fs::write(&out, format!("{path}\n{spine}\n"))
-            .map_err(|e| format!("Failed to write {out:?}: {e}"));
-    }
-    RealSystemCommandExecutor.open_file_at_chapter(&path, spine)
-}
-
-#[tauri::command(async)]
-fn reading_history(state: State<'_, AppState>) -> Vec<history::Entry> {
-    history::list(state.library())
-}
-
-#[tauri::command(async)]
-fn forget_history(
-    state: State<'_, AppState>,
-    source: String,
-    key: String,
-) -> Result<Vec<history::Entry>, String> {
-    history::forget(&source, &key)?;
-    Ok(history::list(state.library()))
-}
-
-/// Reads keybindings.toml again. Returns what is wrong with it, if anything.
-#[tauri::command(async)]
-fn keymap_problems() -> Vec<String> {
-    bookokrat::keybindings::reload_keymap()
-        .into_iter()
-        .map(|error| error.message)
-        .collect()
-}
-
-/// The default bindings with the user's `keybindings.toml` applied on top.
-#[tauri::command(async)]
-fn keymap() -> HashMap<&'static str, Vec<BindingDto>> {
-    for error in bookokrat::keybindings::reload_keymap() {
-        log::error!("keybindings.toml: {}", error.message);
-    }
-    let keymap = bookokrat::keybindings::keymap();
-    KeyContext::ALL
-        .iter()
-        .filter_map(|ctx| {
-            let bindings = keymap
-                .context(*ctx)?
-                .all_bindings()
-                .into_iter()
-                .filter_map(|(binding, action)| {
-                    Some(BindingDto {
-                        keys: binding.keys().iter().map(key_token).collect(),
-                        action: serde_json::to_value(&action).ok()?,
-                    })
-                })
-                .collect();
-            Some((ctx.config_key(), bindings))
-        })
-        .collect()
+#[tauri::command]
+async fn open_in_viewer(app: AppHandle, chapter: usize) -> Result<(), String> {
+    blocking(app, move |state| {
+        let (path, spine) = match state.book().as_ref() {
+            Some(book) => (
+                book.path.clone(),
+                book.chapters
+                    .get(chapter)
+                    .and_then(|parts| parts.first().copied())
+                    .unwrap_or(0),
+            ),
+            None => (state.open_path()?, 0),
+        };
+        // A viewer opened by an automated check would land on the user's screen.
+        if let Some(script) = &state.script {
+            let out = script.with_file_name("opened.txt");
+            return std::fs::write(&out, format!("{path}\n{spine}\n"))
+                .map_err(|e| format!("Failed to write {out:?}: {e}"));
+        }
+        RealSystemCommandExecutor.open_file_at_chapter(&path, spine)
+    })
+    .await
 }
 
 #[tauri::command]
-fn open_external(state: State<'_, AppState>, url: String) -> Result<(), String> {
-    let allowed = ["http://", "https://", "mailto:"];
-    if !allowed.iter().any(|scheme| url.starts_with(scheme)) {
-        return Err(format!("Refusing to open {url}"));
+async fn reading_history(app: AppHandle) -> Result<Vec<history::Entry>, String> {
+    blocking(app, |state| Ok(history::list(&state.library))).await
+}
+
+#[tauri::command]
+async fn forget_history(
+    app: AppHandle,
+    source: String,
+    key: String,
+) -> Result<Vec<history::Entry>, String> {
+    blocking(app, move |state| {
+        history::forget(&source, &key)?;
+        Ok(history::list(&state.library))
+    })
+    .await
+}
+
+/// Reads keybindings.toml again. Returns what is wrong with it, if anything.
+#[tauri::command]
+async fn keymap_problems(app: AppHandle) -> Result<Vec<String>, String> {
+    blocking(app, |_| {
+        Ok(bookokrat::keybindings::reload_keymap()
+            .into_iter()
+            .map(|error| error.message)
+            .collect())
+    })
+    .await
+}
+
+/// The default bindings with the user's `keybindings.toml` applied on top.
+#[tauri::command]
+async fn keymap(app: AppHandle) -> Result<HashMap<&'static str, Vec<BindingDto>>, String> {
+    blocking(app, |_| {
+        for error in bookokrat::keybindings::reload_keymap() {
+            log::error!("keybindings.toml: {}", error.message);
+        }
+        let keymap = bookokrat::keybindings::keymap();
+        Ok(KeyContext::ALL
+            .iter()
+            .filter_map(|ctx| {
+                let bindings = keymap
+                    .context(*ctx)?
+                    .all_bindings()
+                    .into_iter()
+                    .filter_map(|(binding, action)| {
+                        Some(BindingDto {
+                            keys: binding.keys().iter().map(key_token).collect(),
+                            action: serde_json::to_value(&action).ok()?,
+                        })
+                    })
+                    .collect();
+                Some((ctx.config_key(), bindings))
+            })
+            .collect())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn open_external(app: AppHandle, url: String) -> Result<(), String> {
+    blocking(app, move |state| {
+        let allowed = ["http://", "https://", "mailto:"];
+        if !allowed.iter().any(|scheme| url.starts_with(scheme)) {
+            return Err(format!("Refusing to open {url}"));
+        }
+        // A browser opened by an automated check would land on the user's screen.
+        if let Some(script) = &state.script {
+            let out = script.with_file_name("opened.txt");
+            return std::fs::write(&out, format!("{url}\n"))
+                .map_err(|e| format!("Failed to write {out:?}: {e}"));
+        }
+        open::that_detached(&url).map_err(|e| format!("Failed to open {url}: {e}"))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn appearance(app: AppHandle) -> Result<prefs::Appearance, String> {
+    blocking(app, |_| Ok(prefs::load())).await
+}
+
+#[tauri::command]
+async fn save_prefs(app: AppHandle, prefs: prefs::ReaderPrefs) -> Result<(), String> {
+    blocking(app, move |_| {
+        prefs::save(&prefs).inspect_err(|e| log::error!("Failed to save preferences: {e}"))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn system_fonts(app: AppHandle) -> Result<Vec<String>, String> {
+    blocking(app, |_| Ok(prefs::system_fonts())).await
+}
+
+/// Gives the window the size in `BOOKOKRAT_READER_WINDOW` (as `1360x860`)
+/// and holds it there. A tiling desktop leaves a window that cannot be
+/// resized alone, so several readers under test at once each keep the
+/// size they were given, whatever windows open and close around them.
+#[cfg(feature = "test-harness")]
+fn fix_window_size(app: &AppHandle) {
+    let Ok(asked) = std::env::var("BOOKOKRAT_READER_WINDOW") else {
+        return;
+    };
+    let size = asked
+        .split_once('x')
+        .and_then(|(w, h)| Some((w.parse::<f64>().ok()?, h.parse::<f64>().ok()?)));
+    let (Some((width, height)), Some(window)) = (size, app.get_webview_window("main")) else {
+        log::error!("BOOKOKRAT_READER_WINDOW should be a size such as 1360x860, not {asked}");
+        return;
+    };
+    let size = tauri::LogicalSize::new(width, height);
+    let fixed = window
+        .set_min_size(Some(size))
+        .and_then(|()| window.set_max_size(Some(size)))
+        .and_then(|()| window.set_size(size))
+        .and_then(|()| window.set_resizable(false));
+    if let Err(e) = fixed {
+        log::error!("Failed to hold the window at {asked}: {e}");
     }
-    // A browser opened by an automated check would land on the user's screen.
-    if let Some(script) = &state.script {
-        let out = script.with_file_name("opened.txt");
-        return std::fs::write(&out, format!("{url}\n"))
-            .map_err(|e| format!("Failed to write {out:?}: {e}"));
-    }
-    open::that_detached(&url).map_err(|e| format!("Failed to open {url}: {e}"))
-}
-
-#[tauri::command(async)]
-fn appearance() -> prefs::Appearance {
-    prefs::load()
-}
-
-#[tauri::command(async)]
-fn save_prefs(prefs: prefs::ReaderPrefs) -> Result<(), String> {
-    prefs::save(&prefs).inspect_err(|e| log::error!("Failed to save preferences: {e}"))
-}
-
-#[tauri::command(async)]
-fn system_fonts() -> Vec<String> {
-    prefs::system_fonts()
 }
 
 /// Captures the screen for a replay script by running the command in
 /// `BOOKOKRAT_READER_SHOT_CMD` with the output path, next to the script file.
-#[tauri::command(async)]
-fn script_shot(state: State<'_, AppState>, name: String) -> Result<(), String> {
-    let script = state.script.as_ref().ok_or("No replay script is running")?;
-    let command = std::env::var("BOOKOKRAT_READER_SHOT_CMD")
-        .map_err(|_| "BOOKOKRAT_READER_SHOT_CMD is not set")?;
-    let out = script.with_file_name(format!("{name}.png"));
-    // Give the compositor time to present the frame that was just painted.
-    std::thread::sleep(std::time::Duration::from_millis(150));
-    let status = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!("{command} \"$0\""))
-        .arg(&out)
-        .stdout(std::process::Stdio::null())
-        .status()
-        .map_err(|e| format!("Failed to run {command}: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("{command} exited with {status}"))
-    }
+#[cfg(feature = "test-harness")]
+#[tauri::command]
+async fn script_shot(app: AppHandle, name: String) -> Result<(), String> {
+    blocking(app, move |state| {
+        let script = state.script.as_ref().ok_or("No replay script is running")?;
+        if name.is_empty() || name.contains(['/', '\\']) || name.contains("..") {
+            return Err(format!("{name} is not a plain file name"));
+        }
+        let command = std::env::var("BOOKOKRAT_READER_SHOT_CMD")
+            .map_err(|_| "BOOKOKRAT_READER_SHOT_CMD is not set")?;
+        let out = script.with_file_name(format!("{name}.png"));
+        // Give the compositor time to present the frame that was just painted.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("{command} \"$0\""))
+            .arg(&out)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .map_err(|e| format!("Failed to run {command}: {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("{command} exited with {status}"))
+        }
+    })
+    .await
 }
 
 /// Writes a line of text beside the replay script, for a check to read.
-#[tauri::command(async)]
-fn script_note(state: State<'_, AppState>, name: String, text: String) -> Result<(), String> {
-    let script = state.script.as_ref().ok_or("No replay script is running")?;
-    if name.contains(['/', '\\']) {
-        return Err(format!("{name} is not a plain file name"));
-    }
-    let out = script.with_file_name(format!("{name}.txt"));
-    std::fs::write(&out, text).map_err(|e| format!("Failed to write {out:?}: {e}"))
+#[cfg(feature = "test-harness")]
+#[tauri::command]
+async fn script_note(app: AppHandle, name: String, text: String) -> Result<(), String> {
+    blocking(app, move |state| {
+        let script = state.script.as_ref().ok_or("No replay script is running")?;
+        if name.is_empty() || name.contains(['/', '\\']) || name.contains("..") {
+            return Err(format!("{name} is not a plain file name"));
+        }
+        let out = script.with_file_name(format!("{name}.txt"));
+        std::fs::write(&out, text).map_err(|e| format!("Failed to write {out:?}: {e}"))
+    })
+    .await
 }
 
 /// Sends a real mouse event to the page for a replay script: `press`,
 /// `move` with the button held, or `release`, at a point of the page.
 /// `ratio` is the page's device pixel ratio.
+#[cfg(feature = "test-harness")]
 #[tauri::command(async)]
 fn script_mouse(
     window: tauri::WebviewWindow,
@@ -1888,9 +1830,9 @@ fn script_mouse(
     }
 }
 
-#[tauri::command(async)]
-fn lookup_targets() -> Result<lookup::Targets, String> {
-    lookup::targets()
+#[tauri::command]
+async fn lookup_targets(app: AppHandle) -> Result<lookup::Targets, String> {
+    blocking(app, |_| lookup::targets()).await
 }
 
 #[tauri::command]
@@ -1919,14 +1861,18 @@ fn lookup_cancel(state: State<'_, AppState>, id: u64) {
 
 /// Under a replay script the text goes to `clipboard.txt` beside the script,
 /// so automated checks can read it and never touch the real clipboard.
-#[tauri::command(async)]
-fn copy_text(state: State<'_, AppState>, text: String) -> Result<(), String> {
-    if let Some(script) = &state.script {
-        let out = script.with_file_name("clipboard.txt");
-        return std::fs::write(&out, text).map_err(|e| format!("Failed to write {out:?}: {e}"));
-    }
-    bookokrat::clipboard::copy_to_clipboard(&text)
-        .inspect_err(|e| log::error!("Failed to copy to the clipboard: {e}"))
+#[tauri::command]
+async fn copy_text(app: AppHandle, text: String) -> Result<(), String> {
+    blocking(app, move |state| {
+        if let Some(script) = &state.script {
+            let out = script.with_file_name("clipboard.txt");
+            return std::fs::write(&out, text)
+                .map_err(|e| format!("Failed to write {out:?}: {e}"));
+        }
+        bookokrat::clipboard::copy_to_clipboard(&text)
+            .inspect_err(|e| log::error!("Failed to copy to the clipboard: {e}"))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1944,6 +1890,10 @@ fn take_open_request() -> Option<instance::OpenRequest> {
 /// waiting to be saved, then quit. A page that does not answer is not
 /// waited for long.
 fn ask_page_to_quit(app: &AppHandle) {
+    static QUITTING: AtomicBool = AtomicBool::new(false);
+    if QUITTING.swap(true, Ordering::SeqCst) {
+        return;
+    }
     if let Err(e) = app.emit("close-requested", ()) {
         log::error!("Failed to tell the page the reader is closing: {e}");
         app.exit(0);
@@ -1981,17 +1931,19 @@ fn menu_with_saving_quit(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tau
     Ok(menu)
 }
 
+#[cfg(feature = "test-harness")]
 #[tauri::command]
-fn perf_report(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    report: serde_json::Value,
-) -> Result<(), String> {
-    if let Some(out) = &state.perf_out {
-        let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
-        std::fs::write(out, json).map_err(|e| format!("Failed to write {out:?}: {e}"))?;
-    }
-    app.exit(0);
+async fn perf_report(app: AppHandle, report: serde_json::Value) -> Result<(), String> {
+    let exit_app = app.clone();
+    blocking(app, move |state| {
+        if let Some(out) = &state.perf_out {
+            let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+            place::write_whole(out, &json)?;
+        }
+        Ok(())
+    })
+    .await?;
+    exit_app.exit(0);
     Ok(())
 }
 
@@ -2021,551 +1973,6 @@ fn key_token(input: &KeyInput) -> String {
     token + &name
 }
 
-/// An entry of the contents list, by the file it leads to.
-struct TocEntry {
-    file: usize,
-    title: String,
-    anchor: Option<String>,
-}
-
-fn toc_dto(items: &[TocItem], doc: &Epub, entries: &mut Vec<TocEntry>) -> Vec<TocDto> {
-    items
-        .iter()
-        .map(|item| {
-            let (title, href, anchor, children) = match item {
-                TocItem::Chapter {
-                    title,
-                    href,
-                    anchor,
-                } => (title, Some(href.as_str()), anchor, &[][..]),
-                TocItem::Section {
-                    title,
-                    href,
-                    anchor,
-                    children,
-                    ..
-                } => (title, href.as_deref(), anchor, children.as_slice()),
-            };
-            let chapter = href.and_then(|h| chapter_for_href(h, doc));
-            if let Some(file) = chapter {
-                entries.push(TocEntry {
-                    file,
-                    title: title.clone(),
-                    anchor: anchor.clone(),
-                });
-            }
-            TocDto {
-                title: title.clone(),
-                chapter,
-                anchor: anchor.clone(),
-                node: None,
-                children: toc_dto(children, doc, entries),
-            }
-        })
-        .collect()
-}
-
-/// The names the contents list gives files: that of the first entry leading
-/// to the file itself, or to an anchor with nothing to read ahead of it. An
-/// entry pointing further in names what is there, such as one of a book's
-/// endnotes, not the file; such a file is named by its first heading.
-fn chapter_names(doc: &mut Epub, entries: &[TocEntry]) -> HashMap<usize, String> {
-    let mut names = HashMap::new();
-    let mut pages: HashMap<usize, Option<String>> = HashMap::new();
-    for entry in entries {
-        if names.contains_key(&entry.file) {
-            continue;
-        }
-        let opens = match &entry.anchor {
-            None => true,
-            Some(anchor) => pages
-                .entry(entry.file)
-                .or_insert_with(|| {
-                    doc.set_current_chapter(entry.file)
-                        .then(|| doc.get_current_str().map(|(html, _)| html))
-                        .flatten()
-                })
-                .as_deref()
-                .is_none_or(|html| anchor_opens_page(html, anchor)),
-        };
-        if opens {
-            names.insert(entry.file, entry.title.clone());
-        }
-    }
-    names
-}
-
-/// Whether an anchor sits at the start of a page: no text comes before the
-/// element that carries it. An anchor the page lacks counts as its start,
-/// since a link to it lands there.
-fn anchor_opens_page(html: &str, anchor: &str) -> bool {
-    let body = html.find("<body").map_or(html, |at| &html[at..]);
-    let Some(at) = ["id", "name"]
-        .iter()
-        .flat_map(|attr| ['"', '\''].map(|quote| format!("{attr}={quote}{anchor}{quote}")))
-        .filter_map(|needle| body.find(&needle))
-        .min()
-    else {
-        return true;
-    };
-    let before = &body[..body[..at].rfind('<').unwrap_or(0)];
-    let mut text = String::new();
-    let mut in_tag = false;
-    for ch in before.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => text.push(ch),
-            _ => {}
-        }
-    }
-    let text = text
-        .to_ascii_lowercase()
-        .replace("&nbsp;", " ")
-        .replace("&#160;", " ")
-        .replace("&#xa0;", " ");
-    text.trim().is_empty()
-}
-
-/// Points the contents list at the reader's chapters instead of the book's files.
-fn retarget(items: &mut [TocDto], chapter_of: &[(usize, usize)]) {
-    for item in items {
-        item.chapter = item
-            .chapter
-            .and_then(|spine_index| chapter_of.get(spine_index))
-            .map(|(chapter, _)| *chapter);
-        retarget(&mut item.children, chapter_of);
-    }
-}
-
-/// Sorts the book's files into chapters. A file starts a chapter if the
-/// contents list names it or it opens with a heading; any other file carries
-/// on the chapter before it. Files ahead of the first chapter (a cover, a
-/// dedication) stay on their own, and so does everything in a book whose
-/// contents list names too little to go by.
-fn group_chapters(doc: &mut Epub, listed: &HashSet<usize>) -> Vec<Vec<usize>> {
-    let count = doc.get_num_chapters();
-    if listed.len() < 2 {
-        return (0..count).map(|index| vec![index]).collect();
-    }
-    let mut chapters: Vec<Vec<usize>> = Vec::new();
-    let mut in_chapter = false;
-    for index in 0..count {
-        let starts_chapter = listed.contains(&index)
-            || (doc.set_current_chapter(index)
-                && doc
-                    .get_current_str()
-                    .is_some_and(|(html, _)| opens_with_heading(&html)));
-        match chapters.last_mut() {
-            Some(parts) if in_chapter && !starts_chapter => parts.push(index),
-            _ => {
-                chapters.push(vec![index]);
-                in_chapter = starts_chapter;
-            }
-        }
-    }
-    chapters
-}
-
-/// Whether the first thing in a page's body, inside any wrapping elements,
-/// is a heading.
-fn opens_with_heading(html: &str) -> bool {
-    const WRAPPERS: [&str; 8] = [
-        "div", "section", "article", "header", "hgroup", "main", "span", "a",
-    ];
-    let Some(body) = html.find("<body").and_then(|at| {
-        let rest = &html[at..];
-        rest.find('>').map(|end| &rest[end + 1..])
-    }) else {
-        return false;
-    };
-    let mut rest = body.trim_start();
-    loop {
-        if let Some(after) = rest.strip_prefix("<!--") {
-            match after.find("-->") {
-                Some(end) => rest = after[end + 3..].trim_start(),
-                None => return false,
-            }
-            continue;
-        }
-        let Some(tag) = rest.strip_prefix('<') else {
-            return false;
-        };
-        // An empty anchor ahead of the heading closes before it.
-        if tag.starts_with('/') {
-            match tag.find('>') {
-                Some(end) => rest = tag[end + 1..].trim_start(),
-                None => return false,
-            }
-            continue;
-        }
-        let name: String = tag
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric())
-            .collect::<String>()
-            .to_ascii_lowercase();
-        if matches!(name.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
-            return true;
-        }
-        if !WRAPPERS.contains(&name.as_str()) {
-            return false;
-        }
-        match tag.find('>') {
-            Some(end) => rest = tag[end + 1..].trim_start(),
-            None => return false,
-        }
-    }
-}
-
-/// TOC hrefs are stored relative to the book root already; the join is a
-/// fallback for books whose NCX stores them relative to the OPF instead.
-fn chapter_for_href(href: &str, doc: &Epub) -> Option<usize> {
-    let base = doc.root_file.parent().unwrap_or_else(|| Path::new(""));
-    let path = Path::new(href);
-    let resolved = if path.is_absolute() || path.starts_with(base) {
-        path.to_path_buf()
-    } else {
-        base.join(path)
-    };
-    doc.resource_uri_to_chapter(&dto::normalize(&resolved))
-}
-
-/// The file a book opens at the first time: where it says its text begins,
-/// or else the first page past its cover.
-fn reading_start(doc: &mut Epub) -> usize {
-    let count = doc.get_num_chapters();
-    let declared = DeclaredPages::read(doc);
-    let has_text = |doc: &mut Epub, index: usize| page_look(doc, index).is_some_and(|p| p.text);
-    if let Some(start) = declared
-        .start
-        .filter(|start| *start < count && !declared.covers.contains(start))
-    {
-        // Publishers often point the start at a splash, such as their logo,
-        // just ahead of the title page.
-        if !has_text(doc, start) && start + 1 < count && has_text(doc, start + 1) {
-            return start + 1;
-        }
-        return start;
-    }
-    let mut passed_cover = false;
-    for index in 0..count {
-        let Some(page) = page_look(doc, index) else {
-            return index;
-        };
-        let linear = doc.spine.get(index).is_none_or(|item| item.linear);
-        // A page that is one picture and nothing else is the cover, the
-        // first time; after that it is the book itself, as in a comic.
-        let cover =
-            declared.covers.contains(&index) || (!page.text && page.pictures == 1 && !passed_cover);
-        let blank = !page.text && page.pictures == 0;
-        if linear && !page.jacket && !cover && !blank {
-            return index;
-        }
-        passed_cover |= page.pictures > 0;
-    }
-    0
-}
-
-struct PageLook {
-    text: bool,
-    pictures: usize,
-    /// The page Calibre writes ahead of a book with its catalogue entry.
-    jacket: bool,
-}
-
-fn page_look(doc: &mut Epub, index: usize) -> Option<PageLook> {
-    if !doc.set_current_chapter(index) {
-        return None;
-    }
-    let (html, _mime) = doc.get_current_str()?;
-    let lower = html.to_ascii_lowercase();
-    let body = &lower[lower.find("<body").unwrap_or(0)..];
-    let pictures = ["<img", "<image", "<svg:image"]
-        .iter()
-        .map(|tag| body.matches(tag).count())
-        .sum();
-    let document = HtmlToMarkdownConverter::new().convert(&html);
-    Some(PageLook {
-        text: search::lines_of(&document, 0)
-            .iter()
-            .any(|line| !line.text.trim().is_empty()),
-        pictures,
-        jacket: is_jacket(&html),
-    })
-}
-
-/// What a book says about its own pages: where the text begins and which
-/// page is the cover, from the EPUB 3 landmarks or the older OPF guide.
-#[derive(Default)]
-struct DeclaredPages {
-    start: Option<usize>,
-    covers: HashSet<usize>,
-}
-
-impl DeclaredPages {
-    fn read(doc: &mut Epub) -> Self {
-        let mut pages = Self::default();
-        if let Some(nav) = doc
-            .get_nav_id()
-            .and_then(|id| doc.resources.get(&id))
-            .map(|resource| resource.path.clone())
-        {
-            pages.take(doc, &nav, "a", "landmarks");
-        }
-        let opf = doc.root_file.clone();
-        pages.take(doc, &opf, "reference", "");
-        pages
-    }
-
-    /// Takes the start and covers named by the `tag` elements of the file at
-    /// `path` (inside a `nav` of the kind `within`, when given), unless an
-    /// earlier source already named a start.
-    fn take(&mut self, doc: &mut Epub, path: &Path, tag: &str, within: &str) {
-        let Some(xml) = doc.get_resource_str_by_path(path) else {
-            log::error!("Failed to read {path:?} from the book");
-            return;
-        };
-        let parsed = match roxmltree::Document::parse(&xml) {
-            Ok(parsed) => parsed,
-            Err(e) => {
-                log::warn!("Failed to parse {path:?} for the book's landmarks: {e}");
-                return;
-            }
-        };
-        let kind = |node: roxmltree::Node| {
-            node.attributes()
-                .find(|attr| attr.name() == "type")
-                .map(|attr| attr.value().to_ascii_lowercase())
-                .unwrap_or_default()
-        };
-        let dir = path.parent().unwrap_or_else(|| Path::new(""));
-        let mut start = None;
-        for node in parsed.descendants() {
-            if !node.is_element() || node.tag_name().name() != tag {
-                continue;
-            }
-            if !within.is_empty()
-                && !node.ancestors().any(|up| {
-                    up.tag_name().name() == "nav"
-                        && kind(up).split_whitespace().any(|k| k == within)
-                })
-            {
-                continue;
-            }
-            let Some(href) = node.attributes().find(|attr| attr.name() == "href") else {
-                continue;
-            };
-            let file = href.value().split('#').next().unwrap_or_default();
-            let full = dto::normalize(&dir.join(dto::percent_decode(file)));
-            let Some(index) = doc.resource_uri_to_chapter(&full) else {
-                continue;
-            };
-            let kinds = kind(node);
-            for k in kinds.split_whitespace() {
-                match k {
-                    "cover" => {
-                        self.covers.insert(index);
-                    }
-                    "bodymatter" | "text" | "start" => {
-                        start.get_or_insert(index);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if self.start.is_none() {
-            self.start = start;
-        }
-    }
-}
-
-/// Calls `found` with the level and text of each heading in a block,
-/// looking inside the wrappers a book sets around its sections.
-fn headings_in(node: &bookokrat::markdown::Node, found: &mut impl FnMut(u8, String)) {
-    match &node.block {
-        Block::Heading { level, content } => {
-            let text = search::plain_text(content);
-            let title = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !title.is_empty() {
-                found(level.as_u8(), title);
-            }
-        }
-        Block::EpubBlock { content, .. } => {
-            for inner in content {
-                headings_in(inner, found);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Whether a page is the one Calibre writes ahead of a book with its
-/// catalogue entry.
-fn is_jacket(html: &str) -> bool {
-    let lower = html.to_ascii_lowercase();
-    let head = lower
-        .find("<body")
-        .map_or(lower.as_str(), |at| &lower[..at]);
-    head.contains("calibre-content") && head.contains("\"jacket\"")
-}
-
-fn first_heading(document: &Document) -> Option<String> {
-    document.blocks.iter().find_map(|node| match &node.block {
-        Block::Heading { content, .. } => {
-            let text = search::plain_text(content);
-            let trimmed = text.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        }
-        _ => None,
-    })
-}
-
-fn file_stem(path: &str) -> String {
-    Path::new(path)
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.to_string())
-}
-
-/// A file inside the open book, from a URL of the form `/<opening>/<path>`.
-fn book_resource(app: &AppHandle, uri_path: &str) -> Option<(Vec<u8>, String)> {
-    let decoded = dto::percent_decode(uri_path.trim_start_matches('/'));
-    let (opening, path) = decoded.split_once('/')?;
-    let state = app.state::<AppState>();
-    let mut guard = state.book();
-    let book = guard.as_mut().filter(|book| book.opening == opening)?;
-    let bytes = book.doc.get_resource_by_path(path)?;
-    let mime = book
-        .doc
-        .get_resource_mime_by_path(path)
-        .unwrap_or_else(|| "application/octet-stream".to_string());
-    Some((bytes, mime))
-}
-
-/// Where a book's scaled-down cover is kept. The name follows the file's
-/// size and date as well as its path, so a replaced book gets a fresh cover.
-fn cover_cache_path(app: &AppHandle, book: &Path) -> Result<PathBuf, String> {
-    let meta = std::fs::metadata(book).map_err(|e| format!("Failed to read {book:?}: {e}"))?;
-    let mut hasher = DefaultHasher::new();
-    book.hash(&mut hasher);
-    meta.len().hash(&mut hasher);
-    meta.modified().ok().hash(&mut hasher);
-    (COVER_MAX_WIDTH, COVER_MAX_HEIGHT).hash(&mut hasher);
-    let dir = app
-        .path()
-        .app_cache_dir()
-        .map_err(|e| format!("Could not determine the cache directory: {e}"))?;
-    Ok(dir
-        .join("covers")
-        .join(format!("{:016x}.jpg", hasher.finish())))
-}
-
-fn store_cover(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    // Written beside its final name and moved into place, so a cover that is
-    // being read is always a whole file.
-    let partial = path.with_extension(format!("{}.part", std::process::id()));
-    std::fs::write(&partial, bytes)?;
-    std::fs::rename(&partial, path)
-}
-
-/// A PDF's first page, drawn as wide as a cover is shown.
-fn first_page(book: &str) -> Result<image::DynamicImage, String> {
-    let failed = |e: mupdf::Error| format!("Failed to draw the first page of {book}: {e}");
-    let doc = mupdf::Document::open(book).map_err(failed)?;
-    let page = doc.load_page(0).map_err(failed)?;
-    let bounds = page.bounds().map_err(failed)?;
-    let scale = COVER_MAX_WIDTH as f32 / (bounds.x1 - bounds.x0).max(1.0);
-    let pixmap = page
-        .to_pixmap(
-            &mupdf::Matrix::new_scale(scale, scale),
-            &mupdf::Colorspace::device_rgb(),
-            false,
-            false,
-        )
-        .map_err(failed)?;
-    let (width, height) = (pixmap.width(), pixmap.height());
-    let row = width as usize * 3;
-    let stride = pixmap.stride() as usize;
-    let mut pixels = Vec::with_capacity(row * height as usize);
-    for line in pixmap.samples().chunks(stride).take(height as usize) {
-        pixels.extend_from_slice(&line[..row]);
-    }
-    image::RgbImage::from_raw(width, height, pixels)
-        .map(image::DynamicImage::ImageRgb8)
-        .ok_or_else(|| format!("The first page of {book} came out the wrong size"))
-}
-
-/// A page of the open PDF as a PNG, from a URL of the form
-/// `/<opening>/<stamp>/<page>/<width in pixels>`. The stamp only keeps one
-/// look of the page apart from another in the web view's cache.
-fn page_image(app: &AppHandle, uri_path: &str) -> Result<Vec<u8>, String> {
-    let path = dto::percent_decode(uri_path.trim_start_matches('/'));
-    let mut parts = path.split('/');
-    let opening = parts.next().unwrap_or_default();
-    let mut parts = parts.skip(1);
-    let mut number = || parts.next().and_then(|part| part.parse::<usize>().ok());
-    let (Some(page), Some(width)) = (number(), number()) else {
-        return Err(format!("{uri_path} does not name a page"));
-    };
-    let handle = app
-        .state::<AppState>()
-        .pdf()
-        .as_ref()
-        .filter(|open| open.opening == opening)
-        .map(|open| open.handle.clone())
-        .ok_or_else(|| format!("{uri_path} is not a page of the open document"))?;
-    let width = u16::try_from(width).map_err(|_| format!("{width} pixels is too wide"))?;
-    pdf::png(&*handle.page(page, width)?)
-}
-
-/// The id of a book's cover image. The epub crate looks only for the EPUB 3
-/// marking in an EPUB 3 book, but many name their cover the EPUB 2 way,
-/// with `<meta name="cover">`, as readers accept.
-fn cover_id<R: std::io::Read + std::io::Seek>(doc: &EpubDoc<R>) -> Option<String> {
-    doc.get_cover_id().or_else(|| {
-        let id = doc.mdata("cover")?.value.clone();
-        let resource = doc.resources.get(&id)?;
-        resource.mime.starts_with("image/").then_some(id)
-    })
-}
-
-/// The cover image inside a book, as a JPEG small enough for the library.
-fn book_cover(app: &AppHandle, uri_path: &str) -> Result<Vec<u8>, String> {
-    let book = dto::percent_decode(uri_path.trim_start_matches('/'));
-    let cached = cover_cache_path(app, Path::new(&book))?;
-    if let Ok(bytes) = std::fs::read(&cached) {
-        return Ok(bytes);
-    }
-
-    let image = if is_paged(&book) {
-        first_page(&book)?
-    } else {
-        let mut doc = app.state::<AppState>().manager().load_epub(&book)?;
-        let (data, _mime) = cover_id(&doc)
-            .and_then(|id| doc.get_resource(&id))
-            .ok_or_else(|| format!("{book} has no cover image"))?;
-        image::load_from_memory(&data)
-            .map_err(|e| format!("Failed to decode the cover of {book}: {e}"))?
-    };
-    let image = if image.width() > COVER_MAX_WIDTH || image.height() > COVER_MAX_HEIGHT {
-        image.resize(COVER_MAX_WIDTH, COVER_MAX_HEIGHT, FilterType::Lanczos3)
-    } else {
-        image
-    };
-    let mut bytes = Vec::new();
-    JpegEncoder::new_with_quality(&mut bytes, COVER_JPEG_QUALITY)
-        .encode_image(&image.to_rgb8())
-        .map_err(|e| format!("Failed to encode the cover of {book}: {e}"))?;
-
-    if let Err(e) = store_cover(&cached, &bytes) {
-        log::error!("Failed to keep the cover of {book} at {cached:?}: {e}");
-    }
-    Ok(bytes)
-}
-
 /// On NVIDIA's driver under Wayland, WebKitGTK's GPU renderer kills the app
 /// with "Error 71 (Protocol error) dispatching to Wayland display" as soon as
 /// it presents a frame. Turning off the driver's explicit sync avoids that
@@ -2590,7 +1997,12 @@ fn init_logging() {
     let Ok(terminal_log) = bookokrat::library::resolve_log_path() else {
         return;
     };
-    if let Ok(file) = File::create(terminal_log.with_file_name("reader.log")) {
+    let log_path = terminal_log.with_file_name("reader.log");
+    if let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
         let _ = simplelog::WriteLogger::init(
             simplelog::LevelFilter::Info,
             simplelog::Config::default(),
@@ -2603,9 +2015,12 @@ fn main() {
     #[cfg(target_os = "linux")]
     work_around_nvidia_wayland_crash();
     // A test run is never handed to, or hands its book to, a reader in use.
+    #[cfg(feature = "test-harness")]
     let testing = ["BOOKOKRAT_READER_PERF", "BOOKOKRAT_READER_SCRIPT"]
         .iter()
         .any(|name| std::env::var_os(name).is_some());
+    #[cfg(not(feature = "test-harness"))]
+    let testing = false;
     let instance = if testing {
         None
     } else {
@@ -2631,11 +2046,16 @@ fn main() {
                 ask_page_to_quit(app);
             }
         });
-    let app = builder
+    let builder = builder
+        .plugin(tauri_plugin_dialog::init())
         .manage(AppState::from_env())
         .setup(move |app| {
             if let Some(socket) = socket {
                 instance::listen(socket, app.handle().clone());
+            }
+            #[cfg(feature = "test-harness")]
+            if testing {
+                fix_window_size(app.handle());
             }
             Ok(())
         })
@@ -2643,18 +2063,24 @@ fn main() {
             let app = ctx.app_handle().clone();
             tauri::async_runtime::spawn_blocking(move || {
                 let response = match book_resource(&app, request.uri().path()) {
-                    Some((bytes, mime)) => tauri::http::Response::builder()
-                        .header("Content-Type", mime)
-                        .header("Cache-Control", "max-age=3600")
-                        .body(bytes),
+                    Some((bytes, mime)) => {
+                        let mut builder = tauri::http::Response::builder()
+                            .header("Content-Type", mime)
+                            .header("X-Content-Type-Options", "nosniff")
+                            .header("Cache-Control", "max-age=3600");
+                        if mime == "image/svg+xml" {
+                            builder = builder.header(
+                                "Content-Security-Policy",
+                                "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+                            );
+                        }
+                        builder.body(bytes)
+                    }
                     None => tauri::http::Response::builder()
                         .status(404)
                         .body(Vec::new()),
                 };
-                match response {
-                    Ok(response) => responder.respond(response),
-                    Err(e) => log::error!("Failed to build book resource response: {e}"),
-                }
+                respond_or_500(responder, response, "book resource");
             });
         })
         .register_asynchronous_uri_scheme_protocol("bookcover", |ctx, request, responder| {
@@ -2663,6 +2089,7 @@ fn main() {
                 let response = match book_cover(&app, request.uri().path()) {
                     Ok(bytes) => tauri::http::Response::builder()
                         .header("Content-Type", "image/jpeg")
+                        .header("X-Content-Type-Options", "nosniff")
                         .header("Cache-Control", "max-age=3600")
                         .body(bytes),
                     Err(e) => {
@@ -2672,10 +2099,7 @@ fn main() {
                             .body(Vec::new())
                     }
                 };
-                match response {
-                    Ok(response) => responder.respond(response),
-                    Err(e) => log::error!("Failed to build book cover response: {e}"),
-                }
+                respond_or_500(responder, response, "book cover");
             });
         })
         .register_asynchronous_uri_scheme_protocol("bookpage", |ctx, request, responder| {
@@ -2684,6 +2108,7 @@ fn main() {
                 let response = match page_image(&app, request.uri().path()) {
                     Ok(bytes) => tauri::http::Response::builder()
                         .header("Content-Type", "image/png")
+                        .header("X-Content-Type-Options", "nosniff")
                         .header("Cache-Control", "max-age=600")
                         .body(bytes),
                     Err(e) => {
@@ -2693,60 +2118,116 @@ fn main() {
                             .body(Vec::new())
                     }
                 };
-                match response {
-                    Ok(response) => responder.respond(response),
-                    Err(e) => log::error!("Failed to build page response: {e}"),
-                }
+                respond_or_500(responder, response, "page");
             });
-        })
-        .invoke_handler(tauri::generate_handler![
-            launch_info,
-            list_books,
-            book_details,
-            open_book,
-            load_chapter,
-            save_place,
-            set_reading,
-            annotations,
-            add_annotation,
-            edit_annotation,
-            delete_annotation,
-            marks,
-            set_mark,
-            delete_mark,
-            add_page_annotation,
-            set_page_mark,
-            save_page_place,
-            pdf_layer,
-            pdf_look,
-            pdf_watch,
-            pdf_page_text,
-            pdf_find_pages,
-            synctex_inverse,
-            search_book,
-            book_stats,
-            chapter_html,
-            export_notes,
-            open_in_viewer,
-            reading_history,
-            forget_history,
-            keymap_problems,
-            keymap,
-            open_external,
-            appearance,
-            save_prefs,
-            system_fonts,
-            script_shot,
-            script_note,
-            script_mouse,
-            lookup_targets,
-            lookup_run,
-            lookup_cancel,
-            copy_text,
-            quit,
-            take_open_request,
-            perf_report
-        ])
+        });
+
+    #[cfg(feature = "test-harness")]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        launch_info,
+        library,
+        add_to_library,
+        choose_for_library,
+        remove_from_library,
+        remove_library_folder,
+        book_details,
+        book_details_batch,
+        open_book,
+        load_chapter,
+        save_place,
+        set_reading,
+        annotations,
+        add_annotation,
+        edit_annotation,
+        delete_annotation,
+        marks,
+        set_mark,
+        delete_mark,
+        add_page_annotation,
+        set_page_mark,
+        save_page_place,
+        pdf_layer,
+        pdf_look,
+        pdf_watch,
+        pdf_page_text,
+        pdf_find_pages,
+        synctex_inverse,
+        search_book,
+        book_stats,
+        chapter_html,
+        export_notes,
+        open_in_viewer,
+        reading_history,
+        forget_history,
+        keymap_problems,
+        keymap,
+        open_external,
+        appearance,
+        save_prefs,
+        system_fonts,
+        script_shot,
+        script_note,
+        script_mouse,
+        lookup_targets,
+        lookup_run,
+        lookup_cancel,
+        copy_text,
+        quit,
+        take_open_request,
+        perf_report
+    ]);
+    #[cfg(not(feature = "test-harness"))]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        launch_info,
+        library,
+        add_to_library,
+        choose_for_library,
+        remove_from_library,
+        remove_library_folder,
+        book_details,
+        book_details_batch,
+        open_book,
+        load_chapter,
+        save_place,
+        set_reading,
+        annotations,
+        add_annotation,
+        edit_annotation,
+        delete_annotation,
+        marks,
+        set_mark,
+        delete_mark,
+        add_page_annotation,
+        set_page_mark,
+        save_page_place,
+        pdf_layer,
+        pdf_look,
+        pdf_watch,
+        pdf_page_text,
+        pdf_find_pages,
+        synctex_inverse,
+        search_book,
+        book_stats,
+        chapter_html,
+        export_notes,
+        open_in_viewer,
+        reading_history,
+        forget_history,
+        keymap_problems,
+        keymap,
+        open_external,
+        appearance,
+        save_prefs,
+        system_fonts,
+        lookup_targets,
+        lookup_run,
+        lookup_cancel,
+        copy_text,
+        quit,
+        take_open_request
+    ]);
+
+    let app = builder
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
@@ -2760,6 +2241,9 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("failed to start the reader");
     app.run(|app, event| {
+        if let tauri::RunEvent::Exit = event {
+            app.state::<AppState>().lookups.cancel_all();
+        }
         // A book opened from the Finder, or dropped on the Dock icon.
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if let tauri::RunEvent::Opened { urls } = event {
@@ -2770,8 +2254,6 @@ fn main() {
                 }
             }
         }
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-        let _ = (app, event);
     });
     drop(instance);
 }

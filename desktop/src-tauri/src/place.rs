@@ -11,9 +11,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const SESSION_FILE: &str = "reader_session.json";
 
@@ -24,6 +25,11 @@ static SESSION: Mutex<()> = Mutex::new(());
 /// Held across each read-change-write of a bookmarks file: places, marks and
 /// forgotten history entries are written by commands that can run at once.
 static BOOKMARKS: Mutex<()> = Mutex::new(());
+
+/// Held across each read-change-write of the global marks file.
+static GLOBAL_MARKS: Mutex<()> = Mutex::new(());
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Place {
@@ -50,18 +56,40 @@ struct Session {
     /// The book that was open when the app was last used, if one was.
     #[serde(skip_serializing_if = "Option::is_none")]
     reading: Option<String>,
-    /// The library folder last shown, for a start that names none.
+    /// The one library folder earlier versions showed, which starts the
+    /// shelf for a reader that has none yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     library: Option<String>,
     places: HashMap<String, Place>,
 }
 
-fn session_path() -> Result<PathBuf, String> {
+/// A file of the reader's own, beside the libraries the terminal app keeps.
+pub fn reader_data_file(name: &str) -> Result<PathBuf, String> {
     let libraries = library::libraries_data_dir().map_err(|e| e.to_string())?;
     let dir = libraries
         .parent()
         .ok_or("The data directory has no parent")?;
-    Ok(dir.join(SESSION_FILE))
+    Ok(dir.join(name))
+}
+
+fn session_path() -> Result<PathBuf, String> {
+    reader_data_file(SESSION_FILE)
+}
+
+/// Backs up a file that failed to parse so the next save does not silently
+/// destroy the user's data.
+pub fn backup_corrupt(path: &Path) {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".corrupt");
+    let backup = path.with_file_name(name);
+    if !backup.exists()
+        && let Err(e) = fs::copy(path, &backup)
+    {
+        log::error!("Failed to back up corrupt file {path:?} to {backup:?}: {e}");
+    }
 }
 
 fn load_session() -> Session {
@@ -76,6 +104,7 @@ fn load_session() -> Session {
         .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
         .unwrap_or_else(|e| {
             log::error!("Failed to load {path:?}: {e}");
+            backup_corrupt(&path);
             Session::default()
         })
 }
@@ -86,15 +115,39 @@ fn save_session(session: &Session) -> Result<(), String> {
     write_whole(&path, &text)
 }
 
-/// Writes beside the file and moves the result into place, so a crash or a
-/// second writer never leaves half a file.
-fn write_whole(path: &Path, text: &str) -> Result<(), String> {
+/// Writes raw bytes beside the target file, flushes to disk, and atomically
+/// moves the result into place using a process- and thread-unique temp name.
+pub fn write_whole_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("Failed to create {dir:?}: {e}"))?;
     }
-    let partial = path.with_extension(format!("{}.part", std::process::id()));
-    fs::write(&partial, text).map_err(|e| format!("Failed to write {partial:?}: {e}"))?;
-    fs::rename(&partial, path).map_err(|e| format!("Failed to replace {path:?}: {e}"))
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let base = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tmp");
+    let partial = path.with_file_name(format!(".{base}.{}.{seq}.part", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&partial)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&partial);
+        return Err(format!("Failed to write {partial:?}: {e}"));
+    }
+    if let Err(e) = fs::rename(&partial, path) {
+        let _ = fs::remove_file(&partial);
+        return Err(format!("Failed to replace {path:?}: {e}"));
+    }
+    Ok(())
+}
+
+/// Writes beside the file and moves the result into place, so a crash or a
+/// second writer never leaves half a file.
+pub fn write_whole(path: &Path, text: &str) -> Result<(), String> {
+    write_whole_bytes(path, text.as_bytes())
 }
 
 /// The book to reopen when the app starts with no file named, if the last
@@ -102,7 +155,7 @@ fn write_whole(path: &Path, text: &str) -> Result<(), String> {
 pub fn resume_target() -> Option<String> {
     load_session()
         .reading
-        .filter(|path| Path::new(path).is_file())
+        .filter(|path| crate::shelf::is_book(Path::new(path)))
 }
 
 /// The library folder of the last session, if it is still there.
@@ -111,19 +164,6 @@ pub fn last_library() -> Option<PathBuf> {
         .library
         .map(PathBuf::from)
         .filter(|dir| dir.is_dir())
-}
-
-pub fn set_library(dir: &Path) {
-    let _held = SESSION.lock().unwrap_or_else(|e| e.into_inner());
-    let mut session = load_session();
-    let dir = dir.to_string_lossy();
-    if session.library.as_deref() == Some(&*dir) {
-        return;
-    }
-    session.library = Some(dir.into_owned());
-    if let Err(e) = save_session(&session) {
-        log::error!("Failed to record the library folder: {e}");
-    }
 }
 
 /// Records whether a book is being read, for the next start.
@@ -140,8 +180,8 @@ pub fn set_reading(book: Option<&str>) {
 }
 
 /// The terminal app keeps one bookmarks file per library, the folder it was
-/// started in. A book under the reader's library folder belongs to that
-/// library; any other book to the folder it sits in.
+/// started in. `library_dir` is the folder the book is filed with (see
+/// `Library::owner_of`); a book outside it belongs to the folder it sits in.
 fn library_of(library_dir: &Path, book: &Path) -> Result<(library::LibraryPaths, PathBuf), String> {
     let dir = if book.starts_with(library_dir) {
         library_dir
@@ -189,17 +229,38 @@ pub fn local_marks(library_dir: &Path, book: &str) -> Vec<(char, MarkLocation)> 
 }
 
 /// Sets one of the book's own marks, or removes it when given no place.
-/// The book's bookmark must exist already; `remember` makes it.
+/// When `facts` is provided and the book has no bookmark entry yet, a minimal
+/// entry is created lazily without overwriting any existing reading position.
 pub fn set_local_mark(
     library_dir: &Path,
     book: &str,
+    facts: Option<&BookFacts>,
     letter: char,
     place: Option<&MarkLocation>,
 ) -> Result<(), String> {
     let (file, library) = bookmarks_file(library_dir, Path::new(book))?;
     change_bookmarks(&file, |books| {
-        let key = bookmark_key(books, &library, book)
-            .ok_or_else(|| format!("{book} has no bookmark to keep a mark in"))?;
+        let key = match bookmark_key(books, &library, book) {
+            Some(key) => key,
+            None => match (place, facts) {
+                (Some(_), Some(facts)) => {
+                    let key = facts.path.to_string();
+                    let mut obj = Map::new();
+                    obj.insert("book_title".into(), json!(facts.title));
+                    if let Some(author) = facts.author {
+                        obj.insert("book_author".into(), json!(author));
+                    }
+                    obj.insert("total_chapters".into(), json!(facts.chapter_count.max(1)));
+                    obj.insert("absolute_path".into(), json!(facts.path));
+                    books.insert(key.clone(), Value::Object(obj));
+                    key
+                }
+                (None, _) => return Ok(()),
+                (Some(_), None) => {
+                    return Err(format!("{book} has no bookmark to keep a mark in"));
+                }
+            },
+        };
         let fields = books
             .get_mut(&key)
             .and_then(Value::as_object_mut)
@@ -235,6 +296,7 @@ fn global_marks_store() -> Result<GlobalMarks, String> {
 
 /// The marks shared by every library, `A` to `Z`.
 pub fn global_marks() -> Vec<(char, MarkLocation)> {
+    let _held = GLOBAL_MARKS.lock().unwrap_or_else(|e| e.into_inner());
     let read = || -> Result<Vec<(char, MarkLocation)>, String> {
         let store = global_marks_store()?;
         Ok(('A'..='Z')
@@ -248,14 +310,17 @@ pub fn global_marks() -> Vec<(char, MarkLocation)> {
 }
 
 pub fn set_global_mark(letter: char, place: Option<MarkLocation>) -> Result<(), String> {
+    let _held = GLOBAL_MARKS.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = global_marks_store()?;
     match place {
-        Some(place) => store.set(letter, place),
-        None => {
-            store.remove(letter);
-        }
+        Some(place) => store
+            .try_set(letter, place)
+            .map_err(|e| format!("Failed to save global mark {letter}: {e}")),
+        None => store
+            .try_remove(letter)
+            .map(|_| ())
+            .map_err(|e| format!("Failed to remove global mark {letter}: {e}")),
     }
-    Ok(())
 }
 
 /// The bookmarks file is read and written as plain JSON rather than through
@@ -322,6 +387,29 @@ fn chapter_href<R: Read + Seek>(doc: &EpubDoc<R>, chapter: usize) -> String {
         .unwrap_or_else(|| format!("chapter_{chapter}"))
 }
 
+/// Matches a spine resource path against a stored `chapter_href` by exact
+/// equality or full `/`-delimited path-segment suffix, avoiding substring
+/// false positives like `appendix_ch1.xhtml` matching `ch1.xhtml`.
+pub fn path_matches_href(path: &str, href: &str) -> bool {
+    let norm = |s: &str| {
+        let trimmed = s.replace('\\', "/");
+        trimmed
+            .trim_start_matches("./")
+            .trim_start_matches('/')
+            .to_string()
+    };
+    let a = norm(path);
+    let b = norm(href);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    (a.len() > b.len() && a.ends_with(&b) && a.as_bytes()[a.len() - b.len() - 1] == b'/')
+        || (b.len() > a.len() && b.ends_with(&a) && b.as_bytes()[b.len() - a.len() - 1] == b'/')
+}
+
 /// Matches a bookmark's chapter the way the terminal app does: by the
 /// chapter's file, falling back to its position in the book.
 fn chapter_of<R: Read + Seek>(doc: &EpubDoc<R>, mark: &Value) -> Option<usize> {
@@ -329,12 +417,21 @@ fn chapter_of<R: Read + Seek>(doc: &EpubDoc<R>, mark: &Value) -> Option<usize> {
         .get("chapter_href")
         .and_then(Value::as_str)
         .and_then(|href| {
-            doc.spine.iter().position(|item| {
-                doc.resources.get(&item.idref).is_some_and(|resource| {
-                    let path = resource.path.to_string_lossy();
-                    path == href || path.contains(href) || href.contains(&*path)
+            // Prefer exact match before suffix match.
+            doc.spine
+                .iter()
+                .position(|item| {
+                    doc.resources
+                        .get(&item.idref)
+                        .is_some_and(|r| r.path.to_string_lossy() == href)
                 })
-            })
+                .or_else(|| {
+                    doc.spine.iter().position(|item| {
+                        doc.resources.get(&item.idref).is_some_and(|resource| {
+                            path_matches_href(&resource.path.to_string_lossy(), href)
+                        })
+                    })
+                })
         });
     let by_index = || {
         mark.get("chapter_index")
@@ -527,4 +624,66 @@ pub fn remember_paged(
         },
     );
     save_session(&session)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_matches_href_exact_and_segment_suffix_only() {
+        assert!(path_matches_href("OEBPS/Text/ch1.xhtml", "OEBPS/Text/ch1.xhtml"));
+        assert!(path_matches_href("OEBPS/Text/ch1.xhtml", "ch1.xhtml"));
+        assert!(path_matches_href("OEBPS/Text/ch1.xhtml", "Text/ch1.xhtml"));
+        assert!(path_matches_href("ch1.xhtml", "./OEBPS/Text/ch1.xhtml"));
+        assert!(path_matches_href("OEBPS\\Text\\ch1.xhtml", "Text/ch1.xhtml"));
+
+        // Must NOT match substring filenames across segment boundaries.
+        assert!(!path_matches_href("OEBPS/appendix_ch1.xhtml", "ch1.xhtml"));
+        assert!(!path_matches_href("OEBPS/not_intro.xhtml", "intro.xhtml"));
+        assert!(!path_matches_href("OEBPS/ch1.xhtml", ""));
+        assert!(!path_matches_href("", "ch1.xhtml"));
+    }
+
+    #[test]
+    fn write_whole_atomic_and_thread_safe() {
+        let dir = std::env::temp_dir().join(format!("bookokrat-test-write-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let file = dir.join("state.json");
+
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let target = file.clone();
+                std::thread::spawn(move || {
+                    for j in 0..10 {
+                        write_whole(&target, &format!("{{\"t\":{i},\"n\":{j}}}")).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_text = fs::read_to_string(&file).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&final_text).unwrap();
+        assert!(parsed.is_object());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_corrupt_preserves_first_backup() {
+        let dir = std::env::temp_dir().join(format!("bookokrat-test-corrupt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("reader_session.json");
+        let backup = dir.join("reader_session.json.corrupt");
+        fs::write(&file, "{broken").unwrap();
+        backup_corrupt(&file);
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "{broken");
+        // Second call must not clobber the original backup.
+        fs::write(&file, "{broken2").unwrap();
+        backup_corrupt(&file);
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "{broken");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

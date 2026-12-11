@@ -10,6 +10,7 @@
     onkeep,
     onclose,
     onerror,
+    onfocus,
   }: {
     /** The last search, to pick up again; null starts afresh. */
     initial: { query: string; hits: SearchHit[] } | null;
@@ -21,6 +22,7 @@
     onkeep: (query: string, hits: SearchHit[]) => void;
     onclose: () => void;
     onerror: (message: string) => void;
+    onfocus?: () => void;
   } = $props();
 
   const TYPING_PAUSE_MS = 220;
@@ -29,13 +31,19 @@
   // from is read once, here.
   const start = untrack(() => initial);
   let query = $state(start?.query ?? '');
+  let lastQuery = $state(start?.query ?? '');
   let hits = $state<SearchHit[]>(start?.hits ?? []);
   let searched = $state(start !== null);
+  let searching = $state(false);
   let cursor = $state(0);
   let fieldEl = $state<HTMLInputElement>();
   let listEl = $state<HTMLElement>();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let latest = 0;
+
+  $effect(() => {
+    return () => clearTimeout(timer);
+  });
 
   /** Results under the title of the chapter or page they are in. */
   let rows = $derived(
@@ -60,18 +68,25 @@
     const id = ++latest;
     if (!asked) {
       hits = [];
+      lastQuery = '';
       searched = false;
+      searching = false;
       onkeep('', []);
       return;
     }
+    searching = true;
     try {
       const found = await api.searchBook(asked);
       if (id !== latest) return;
       hits = found;
+      lastQuery = asked;
       searched = true;
+      searching = false;
       cursor = 0;
       onkeep(asked, found);
     } catch (e) {
+      if (id !== latest) return;
+      searching = false;
       onerror(String(e));
     }
   }
@@ -171,7 +186,7 @@
   }
 </script>
 
-<aside aria-label="Search the book" class:focused>
+<aside aria-label="Search the book" class:focused onpointerdown={() => onfocus?.()}>
   <div class="top">
     <span class="label">SEARCH THE {paged ? 'DOCUMENT' : 'BOOK'}</span>
     <button class="close" aria-label="Close search" onclick={onclose}><kbd>Esc</kbd></button>
@@ -198,8 +213,10 @@
         {#each pieces(row.hit) as piece}{#if piece.marked}<mark>{piece.text}</mark>{:else}{piece.text}{/if}{/each}
       </button>
     {/each}
-    {#if searched && hits.length === 0}
-      <p class="empty">Nothing found for “{query.trim()}”.</p>
+    {#if searching}
+      <p class="empty">Searching…</p>
+    {:else if searched && hits.length === 0}
+      <p class="empty">Nothing found for “{lastQuery}”.</p>
     {:else if !searched}
       <p class="empty">
         Type to search every {paged ? 'page' : 'chapter'}. Several words find passages with most

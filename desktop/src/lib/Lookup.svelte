@@ -13,16 +13,23 @@
   let {
     query,
     targets,
+    context,
+    language,
     focused,
     onclose,
     onflash,
+    onfocus,
   }: {
     query: string;
     /** Named targets from config.yaml; empty means the single lookup_command runs. */
     targets: LookupTarget[];
+    /** The paragraph's text before and after the selection, where known. */
+    context: { before: string; after: string } | null;
+    language: string | null | undefined;
     focused: boolean;
     onclose: () => void;
     onflash: (text: string, error?: boolean) => void;
+    onfocus?: () => void;
   } = $props();
 
   type Run = {
@@ -30,15 +37,18 @@
     label: string;
     state: 'running' | 'done' | 'failed';
     text: string;
+    started: number;
+    /** How long the answer took, once it has come. */
+    ms?: number;
   };
 
   /** `j`, `k` and `q` drive the panel, so a target starting with one of them
       gets no hotkey, as in the terminal app's picker. */
   const RESERVED = ['j', 'k', 'q'];
 
-  let shown = $derived(targets.filter((t) => t.display === 'popup'));
-  let outside = $derived(targets.filter((t) => t.display === 'fire_and_forget'));
-  let ordered = $derived([...shown, ...outside]);
+  let inside = $derived(targets.filter((t) => !t.opens_window));
+  let elsewhere = $derived(targets.filter((t) => t.opens_window));
+  let ordered = $derived([...inside, ...elsewhere]);
   let hotkeys = $derived.by(() => {
     const taken = new Set<string>();
     const keys = new Map<string, string>();
@@ -56,12 +66,31 @@
   let run = $state<Run | null>(null);
   let seconds = $state(0);
   let resultEl = $state<HTMLElement>();
+  let groupsEl = $state<HTMLElement>();
+  /** The list of targets is cut short, with more below. */
+  let more = $state(false);
+
+  function measureList() {
+    if (groupsEl) more = groupsEl.scrollTop + groupsEl.clientHeight < groupsEl.scrollHeight - 1;
+  }
+
+  $effect(() => {
+    if (!groupsEl) return;
+    const observer = new ResizeObserver(measureList);
+    observer.observe(groupsEl);
+    return () => observer.disconnect();
+  });
+
+  $effect(() => {
+    void selected;
+    groupsEl?.querySelector('.target.active')?.scrollIntoView({ block: 'nearest' });
+  });
   let scroller: SmoothScroller | undefined;
 
   $effect(() => {
     if (!resultEl) return;
     scroller = new SmoothScroller(resultEl);
-    return () => scroller?.stop();
+    return () => scroller?.destroy();
   });
 
   $effect(() => {
@@ -81,16 +110,23 @@
     const inPanel = !target || target.display === 'popup';
     if (inPanel) {
       cancelRunning();
-      run = { id, label: target?.name ?? 'Lookup', state: 'running', text: '' };
+      run = { id, label: target?.name ?? 'Lookup', state: 'running', text: '', started: performance.now() };
       scroller?.jump(0);
     }
     try {
       const outcome = await api.lookupRun(id, target?.name ?? null, query);
       if (outcome.kind === 'launched') {
         onflash(`Launched ${target?.name ?? 'the lookup command'}`);
-        if (!run) onclose();
+        // One that opened a window elsewhere is done with the card; one that
+        // only plays a sound leaves it up for another look-up.
+        if (!run && target?.opens_window) onclose();
       } else if (outcome.kind === 'output' && run?.id === id) {
-        run = { ...run, state: outcome.ok ? 'done' : 'failed', text: outcome.text };
+        run = {
+          ...run,
+          state: outcome.ok ? 'done' : 'failed',
+          text: outcome.text,
+          ms: performance.now() - run.started,
+        };
       }
     } catch (e) {
       if (!inPanel) onflash(String(e), true);
@@ -124,7 +160,7 @@
     else if (token === 'C-u' || token === 'PageUp') scroller?.by(-page);
     else if (token === 'G' || token === 'End') scroller?.to(resultEl?.scrollHeight ?? 0);
     else if (token === 'Home') scroller?.to(0);
-    else runHotkey(token);
+    else runHotkey(token.toLowerCase());
   }
 
   function runHotkey(key: string) {
@@ -134,6 +170,41 @@
       void start(target);
     }
   }
+
+  /** The words around the selection, cut to its sentence and then to
+      about `room` characters either side, at a word. */
+  function around(room: number): { before: string; after: string } | null {
+    if (!context) return null;
+    const text = context.before + query + context.after;
+    const at = context.before.length;
+    let start = 0;
+    let end = text.length;
+    for (const { index, segment } of new Intl.Segmenter(language ?? undefined, { granularity: 'sentence' }).segment(text)) {
+      if (index <= at && at < index + segment.length) {
+        start = index;
+        end = index + segment.length;
+        break;
+      }
+    }
+    let before = text.slice(start, at).replace(/\s+/g, ' ').trimStart();
+    let after = text.slice(at + query.length, Math.max(end, at + query.length)).replace(/\s+/g, ' ').trimEnd();
+    if (!before && !after) return null;
+    if (before.length > room) before = '…' + before.slice(-room).replace(/^\S*\s/, '');
+    if (after.length > room * 1.4) after = after.slice(0, room * 1.4).replace(/\s\S*$/, '') + '…';
+    return { before, after };
+  }
+
+  let sentence = $derived(around(64));
+  let snippet = $derived(around(18));
+
+  /** Keys of the other look-ups shown here, for the hints. */
+  let others = $derived(
+    inside
+      .filter((t) => t.name !== run?.label)
+      .map((t) => hotkeys.get(t.name))
+      .filter((key): key is string => Boolean(key))
+      .slice(0, 2),
+  );
 
   // ── Showing command output ──────────────────────────────────
 
@@ -258,117 +329,222 @@
       void start(target);
     }}
   >
-    <span class="key">{hotkeys.get(target.name) ?? ''}</span>
     <span class="name">{target.name}</span>
+    {#if target.opens_window}
+      <svg class="away" aria-label="Opens elsewhere" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2.5h5.5V8"></path><path d="M9.5 2.5 2.5 9.5"></path></svg>
+    {/if}
+    {#if hotkeys.get(target.name)}<span class="key">{hotkeys.get(target.name)}</span>{/if}
   </button>
 {/snippet}
 
-<aside aria-label="Look up" class:focused>
-  <div class="top">
-    <span class="label">LOOK UP</span>
-    <button class="close" aria-label="Close lookup" onclick={onclose}><kbd>Esc</kbd></button>
-  </div>
-  <div class="query" class:long={query.length > 28}>{query}</div>
-
+{#snippet list()}
   {#if ordered.length > 0}
-    <div class="groups">
-      {#if shown.length > 0}
-        <span class="caption">Shown here</span>
-        <div class="targets">
-          {#each shown as target (target.name)}{@render tile(target)}{/each}
-        </div>
-      {/if}
-      {#if outside.length > 0}
-        <span class="caption">Opens outside the reader</span>
-        <div class="targets">
-          {#each outside as target (target.name)}{@render tile(target)}{/each}
-        </div>
+    <div class="groups" class:more bind:this={groupsEl} onscroll={measureList}>
+      {#if inside.length > 0 && elsewhere.length > 0}<span class="label caption">IN THE READER</span>{/if}
+      {#each inside as target (target.name)}{@render tile(target)}{/each}
+      {#if elsewhere.length > 0}
+        {#if inside.length > 0}<span class="label caption">OPENS ELSEWHERE</span>{/if}
+        {#each elsewhere as target (target.name)}{@render tile(target)}{/each}
       {/if}
     </div>
   {/if}
+{/snippet}
 
-  <div class="result" bind:this={resultEl}>
-    {#if run}
-      <span class="label accent">{run.label.toUpperCase()}</span>
-      {#if run.state === 'running'}
-        <p class="quiet">Thinking… {seconds}s</p>
-      {:else if run.state === 'failed'}
-        <p class="failed">{run.text.trim()}</p>
-      {:else if !run.text.trim()}
-        <p class="quiet">(no output)</p>
-      {:else if hasEscapes}
-        <pre class="terminal">{#each ansiPieces(run.text) as piece}<span style={piece.style}>{piece.text}</span>{/each}</pre>
-      {:else}
-        <div class="answer">
-          {#each byIndent(run.text) as line}
-            {#if line.kind === 'blank'}
-              <div class="blank"></div>
-            {:else}
-              <div class={line.kind} style:padding-left={line.indent ? `${line.indent * 0.3}em` : undefined}>
-                {line.text}
-              </div>
-            {/if}
-          {/each}
+{#snippet words(around: { before: string; after: string } | null)}
+  {#if around}
+    <p class="context">{around.before}<span class="word">{query}</span>{around.after}</p>
+  {/if}
+{/snippet}
+
+{#snippet closer()}
+  <button class="close" aria-label="Close lookup" onclick={onclose}><kbd>Esc</kbd></button>
+{/snippet}
+
+<!-- A click beside the card closes it, as Esc does. -->
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div
+  class="scrim"
+  class:focused
+  onpointerdown={(event) => {
+    if (event.target === event.currentTarget) onclose();
+  }}
+>
+  <aside
+    aria-label="Look up"
+    class:focused
+    class:answering={run !== null}
+    onpointerdown={() => onfocus?.()}
+  >
+    {#if !run}
+      <div class="intro">
+        <div class="top">
+          <span class="label">LOOK UP</span>
+          {@render closer()}
         </div>
-      {/if}
+        <div class="query" class:long={query.length > 28}>{query}</div>
+        {@render words(sentence)}
+      </div>
+      {@render list()}
+      <div class="hints">
+        {#if ordered.length > 0}
+          <span><kbd>j</kbd><kbd>k</kbd> choose</span>
+          <span><kbd>Enter</kbd> run</span>
+        {/if}
+        <span><kbd>Tab</kbd> back to the text</span>
+      </div>
+    {:else}
+      <div class="rail">
+        <div class="intro">
+          <span class="label">LOOK UP</span>
+          <div class="query" class:long={query.length > 20}>{query}</div>
+          {@render words(snippet)}
+        </div>
+        {@render list()}
+      </div>
+      <div class="pane">
+        <div class="pane-top">
+          <span class="label accent">{run.label.toUpperCase()}</span>
+          <span class="status">
+            {#if run.state === 'running'}Asking… {seconds} s{:else if run.state === 'failed'}Failed{:else if run.ms !== undefined && run.ms >= 100}{(run.ms / 1000).toFixed(1)} s{/if}
+          </span>
+          {@render closer()}
+        </div>
+        <div class="result" bind:this={resultEl}>
+          {#if run.state === 'running'}
+            <div class="waiting" aria-label="Waiting for the answer">
+              <span class="bar" style:width="46%"></span>
+              <span class="bar" style:width="96%"></span>
+              <span class="bar" style:width="90%"></span>
+              <span class="bar" style:width="94%"></span>
+              <span class="bar" style:width="58%"></span>
+            </div>
+          {:else if run.state === 'failed'}
+            <p class="failed">{run.text.trim()}</p>
+          {:else if !run.text.trim()}
+            <p class="quiet">(no output)</p>
+          {:else if hasEscapes}
+            <pre class="terminal">{#each ansiPieces(run.text) as piece}<span style={piece.style}>{piece.text}</span>{/each}</pre>
+          {:else}
+            <div class="answer">
+              {#each byIndent(run.text) as line}
+                {#if line.kind === 'blank'}
+                  <div class="blank"></div>
+                {:else}
+                  <div class={line.kind} style:padding-left={line.indent ? `${line.indent * 0.3}em` : undefined}>
+                    {line.text}
+                  </div>
+                {/if}
+              {/each}
+            </div>
+          {/if}
+        </div>
+        <div class="hints">
+          {#if run.state !== 'running'}<span><kbd>j</kbd><kbd>k</kbd> scroll</span>{/if}
+          {#if others.length > 0}
+            <span>{#each others as key}<kbd>{key}</kbd>{/each} other look-ups</span>
+          {/if}
+          <span><kbd>Tab</kbd> back to the text</span>
+        </div>
+      </div>
     {/if}
-  </div>
-
-  <div class="hints">
-    {#if run}
-      <span><kbd>j</kbd><kbd>k</kbd> scroll</span>
-    {:else if ordered.length > 0}
-      <span><kbd>j</kbd><kbd>k</kbd> choose</span>
-      <span><kbd>Enter</kbd> run</span>
-    {/if}
-    <span><kbd>Tab</kbd> back to the text</span>
-  </div>
-</aside>
+  </aside>
+</div>
 
 <style>
+  /* The card floats over the page, which stays where it is. While the text
+     has the focus the card stays up but lets the page be read and clicked. */
+  .scrim {
+    position: absolute;
+    inset: 0;
+    z-index: 11;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 48px 32px;
+    background: color-mix(in srgb, var(--chrome) 55%, transparent);
+    transition: background-color 120ms ease-out;
+    animation: fade-in 120ms ease-out;
+  }
+
+  .scrim:not(.focused) {
+    background: transparent;
+    pointer-events: none;
+  }
+
   aside {
-    flex: 0 0 min(432px, 46%);
-    min-width: 0;
+    --card: color-mix(in srgb, var(--raised) 75%, var(--page));
+    --rule: color-mix(in srgb, var(--text) 7%, var(--card));
+    --picked: color-mix(in srgb, var(--text) 8%, var(--card));
+    width: min(440px, 100%);
+    max-height: 100%;
     min-height: 0;
     display: flex;
     flex-direction: column;
-    padding: 26px 28px 0 30px;
+    overflow: hidden;
+    border-radius: 14px;
+    background: var(--card);
+    box-shadow:
+      0 0 0 1px var(--line),
+      0 30px 80px var(--shadow);
+    pointer-events: auto;
+    animation: pop-in 140ms ease-out;
   }
 
-  .top {
-    flex: none;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
+  /* With a look-up run the card takes two panes at its full size at once,
+     so it does not jump about as the answer arrives. */
+  aside.answering {
+    width: min(820px, 100%);
+    height: min(560px, 100%);
+    flex-direction: row;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .scrim,
+    aside,
+    .bar {
+      animation: none;
+      transition: none;
+    }
   }
 
   .label {
     font-family: var(--font-mono);
-    font-size: 10.5px;
+    font-size: 10px;
     letter-spacing: 0.16em;
     color: var(--muted);
   }
 
   .label.accent {
+    font-size: 10.5px;
     color: var(--accent);
   }
 
   .close {
-    height: 32px;
+    height: 28px;
     display: flex;
     align-items: center;
-    padding: 0 4px;
+    padding: 0 2px;
+  }
+
+  .intro {
+    flex: none;
+    padding: 18px 22px 18px 24px;
+    border-bottom: 1px solid var(--rule);
+  }
+
+  .top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
   }
 
   .query {
-    flex: none;
-    margin: 6px 0 26px;
+    margin-top: 2px;
     font-family: var(--font-reading);
     font-size-adjust: var(--letter-height, none);
     font-style: italic;
-    font-size: 40px;
-    line-height: 1.1;
-    letter-spacing: -0.01em;
+    font-size: 36px;
+    line-height: 1.15;
     color: var(--heading);
     overflow-wrap: anywhere;
     display: -webkit-box;
@@ -381,58 +557,88 @@
   .query.long {
     font-size: 19px;
     line-height: 1.4;
-    letter-spacing: 0;
     -webkit-line-clamp: 4;
     line-clamp: 4;
   }
 
+  .context {
+    margin: 10px 0 0;
+    font-family: var(--font-reading);
+    font-size-adjust: var(--letter-height, none);
+    font-style: italic;
+    font-size: 14px;
+    line-height: 1.55;
+    color: var(--muted);
+    overflow-wrap: break-word;
+  }
+
+  .word {
+    font-style: normal;
+    color: var(--heading);
+    border-bottom: 1px solid var(--accent);
+  }
+
+  /* A long list of targets gives way to the answer, and scrolls. */
   .groups {
-    flex: none;
+    flex: 0 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    scrollbar-width: none;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 1px;
+    padding: 4px 10px 10px;
+  }
+
+  .groups.more {
+    mask-image: linear-gradient(to bottom, black calc(100% - 32px), transparent);
   }
 
   .caption {
-    padding: 0 10px;
-    font-size: 11.5px;
-    color: var(--muted);
-  }
-
-  .targets {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 2px 8px;
-    margin-bottom: 10px;
+    padding: 10px 12px 6px;
   }
 
   .target {
-    display: flex;
-    align-items: baseline;
-    gap: 12px;
-    min-width: 0;
-    padding: 7px 10px;
-    border-radius: 7px;
-    line-height: 20px;
-    color: var(--quiet);
-    outline: 1px solid transparent;
-    outline-offset: -1px;
-  }
-
-  .key {
     flex: none;
-    width: 10px;
-    text-align: center;
-    font-family: var(--font-mono);
-    font-size: 11.5px;
-    color: var(--accent);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    height: 38px;
+    padding: 0 10px 0 12px;
+    border-radius: 8px;
+    font-size: 14px;
+    text-align: left;
+    color: var(--text);
   }
 
   .name {
+    flex: 1;
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     text-transform: capitalize;
+  }
+
+  .away {
+    flex: none;
+    color: var(--muted);
+  }
+
+  .key {
+    flex: none;
+    min-width: 20px;
+    height: 20px;
+    padding: 0 5px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid color-mix(in srgb, var(--text) 15%, var(--card));
+    border-radius: 5px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--accent);
   }
 
   .target:hover {
@@ -440,34 +646,162 @@
   }
 
   .target.active {
-    background: var(--soft);
+    background: var(--picked);
     color: var(--heading);
   }
 
-  aside.focused .target.active {
-    outline-color: var(--ring);
+  .target.active .key {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: var(--page);
+  }
+
+  aside:not(.focused) .target.active .key {
+    border-color: color-mix(in srgb, var(--text) 15%, var(--card));
+    background: none;
+    color: var(--accent);
+  }
+
+  .hints {
+    flex: none;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 16px;
+    padding: 10px 22px 11px 24px;
+    border-top: 1px solid var(--rule);
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+
+  .hints span {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  /* ── With an answer: the targets in a rail beside it ── */
+
+  .rail {
+    flex: 0 0 228px;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: color-mix(in srgb, var(--page) 45%, var(--card));
+    border-right: 1px solid var(--rule);
+  }
+
+  .rail .intro {
+    padding: 20px 22px 8px;
+    border-bottom: none;
+  }
+
+  .rail .query {
+    margin-top: 6px;
+    font-size: 26px;
+    line-height: 1.2;
+  }
+
+  .rail .query.long {
+    font-size: 16px;
+    line-height: 1.4;
+  }
+
+  .rail .context {
+    margin-top: 6px;
+    font-size: 12.5px;
+    line-height: 1.5;
+  }
+
+  .rail .groups {
+    flex: 1 1 auto;
+    padding-top: 0;
+  }
+
+  .rail .target {
+    height: 32px;
+    font-size: 13.5px;
+  }
+
+  .pane {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .pane-top {
+    flex: none;
+    height: 58px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 0 20px 0 34px;
+  }
+
+  .status {
+    flex: 1;
+    text-align: right;
+    font-size: 12px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .pane .hints {
+    padding: 10px 34px 11px;
   }
 
   .result {
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-    margin-top: 14px;
-    padding: 24px 10px 0;
-    border-top: 1px solid var(--hairline);
+    padding: 6px 34px 24px;
     font-family: var(--font-reading);
     font-size-adjust: var(--letter-height, none);
     font-variant-numeric: var(--reading-figures, oldstyle-nums);
-    font-size: 15.5px;
-    line-height: 1.62;
+    font-size: 16px;
+    line-height: 1.65;
     scrollbar-width: none;
   }
 
   .result p {
     margin: 0;
+  }
+
+  .waiting {
+    max-width: 480px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding-top: 8px;
+  }
+
+  .bar {
+    height: 11px;
+    border-radius: 4px;
+    background: linear-gradient(
+      90deg,
+      color-mix(in srgb, var(--text) 9%, var(--card)) 0%,
+      color-mix(in srgb, var(--text) 16%, var(--card)) 50%,
+      color-mix(in srgb, var(--text) 9%, var(--card)) 100%
+    );
+    background-size: 200% 100%;
+    animation: shimmer 1.6s linear infinite;
+  }
+
+  .bar:first-child {
+    height: 18px;
+  }
+
+  @keyframes shimmer {
+    from {
+      background-position: 200% 0;
+    }
+    to {
+      background-position: -200% 0;
+    }
   }
 
   .quiet {
@@ -481,13 +815,14 @@
   }
 
   .answer {
+    max-width: 62ch;
     color: var(--text);
     text-wrap: pretty;
     overflow-wrap: break-word;
   }
 
   .head {
-    font-size: 1.25em;
+    font-size: 1.45em;
     font-weight: 500;
     line-height: 1.3;
     color: var(--heading);
@@ -511,23 +846,5 @@
     line-height: 1.55;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
-  }
-
-  .hints {
-    flex: none;
-    min-height: 36px;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px 16px;
-    padding: 0 10px;
-    font-size: 11.5px;
-    color: var(--muted);
-  }
-
-  .hints span {
-    display: flex;
-    align-items: center;
-    gap: 6px;
   }
 </style>

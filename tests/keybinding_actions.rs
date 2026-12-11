@@ -335,6 +335,15 @@ binding_tests! {
     nav_shift_right: KeyContext::Navigation, "<S-Right>",
         setup = |app, _dir| {},
         check = |app| app.navigation_panel.is_in_book_mode();
+    // Only the desktop reader's library acts on these; the terminal app ignores them.
+    nav_a: KeyContext::Navigation, "a",
+        setup = |app, _dir| {},
+        check = |app| matches!(app.focused_panel, FocusedPanel::Main(MainPanel::NavigationList))
+            && app.navigation_panel.is_in_book_mode();
+    nav_dd: KeyContext::Navigation, "dd",
+        setup = |app, _dir| {},
+        check = |app| matches!(app.focused_panel, FocusedPanel::Main(MainPanel::NavigationList))
+            && app.navigation_panel.is_in_book_mode();
     nav_enter: KeyContext::Navigation, "<CR>",
         setup = |app, _dir| {},
         check = |app| matches!(app.focused_panel, FocusedPanel::Main(MainPanel::Content)); // Enter opens book, switches to content

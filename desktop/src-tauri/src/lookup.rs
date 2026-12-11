@@ -21,6 +21,7 @@ struct LookupConfig {
 pub struct TargetDto {
     name: String,
     display: LookupDisplay,
+    opens_window: bool,
 }
 
 #[derive(Serialize)]
@@ -71,7 +72,20 @@ fn terminate(group: i32) {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn terminate(pid: i32) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = std::process::Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(any(unix, windows)))]
 fn terminate(_group: i32) {}
 
 fn load() -> Result<LookupConfig, String> {
@@ -98,6 +112,8 @@ pub fn targets() -> Result<Targets, String> {
             .map(|(name, target)| TargetDto {
                 name,
                 display: target.display,
+                opens_window: target.display == LookupDisplay::FireAndForget
+                    && target.opens_window.unwrap_or(true),
             })
             .collect(),
         fallback: config.lookup_command.map(|_| config.lookup_display),

@@ -45,6 +45,9 @@ pub struct RenderService {
     /// Render generation: bumped when render params change (viewport, zoom, theme).
     /// Responses with a stale generation are discarded.
     render_generation: u64,
+    /// When false (desktop headless mode), state updates do not trigger
+    /// automatic page-0 renders or prefetching, and requests are keyed per width.
+    auto_render: bool,
     _watcher: Option<RecommendedWatcher>,
 }
 
@@ -84,7 +87,58 @@ impl RenderService {
         cache_size: usize,
         prefetch_radius: usize,
     ) -> Self {
-        let cache = Arc::new(Mutex::new(PageCache::new(cache_size)));
+        Self::build(
+            doc_path,
+            cell_size,
+            black,
+            white,
+            true,
+            num_workers,
+            PageCache::new(cache_size),
+            prefetch_radius,
+            true,
+        )
+    }
+
+    /// Create a desktop-oriented render service with a byte-budgeted LRU cache
+    /// and passive state management (no unsolicited page-0 renders or global
+    /// width invalidation).
+    #[must_use]
+    pub fn with_desktop_config(
+        doc_path: PathBuf,
+        black: i32,
+        white: i32,
+        invert_images: bool,
+        num_workers: usize,
+        cache_size: usize,
+        cache_max_bytes: usize,
+    ) -> Self {
+        Self::build(
+            doc_path,
+            CellSize::new(1, 1),
+            black,
+            white,
+            invert_images,
+            num_workers,
+            PageCache::with_byte_budget(cache_size, cache_max_bytes),
+            0,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        doc_path: PathBuf,
+        cell_size: CellSize,
+        black: i32,
+        white: i32,
+        invert_images: bool,
+        num_workers: usize,
+        page_cache: PageCache,
+        prefetch_radius: usize,
+        auto_render: bool,
+    ) -> Self {
+        let cache = Arc::new(Mutex::new(page_cache));
 
         // We use flume for MPMC (multi-producer, multi-consumer) channels.
         // std::sync::mpsc and tokio::sync::mpsc are MPSC only - their Receiver
@@ -113,6 +167,7 @@ impl RenderService {
         let doc_info = Self::load_document_info(&doc_path);
 
         let mut state = RenderState::new(doc_path.clone(), cell_size, black, white);
+        state.invert_images = invert_images;
         if let Some(ref info) = doc_info {
             state.page_count = info.page_count;
         }
@@ -132,6 +187,7 @@ impl RenderService {
             reload_generation,
             last_applied_reload_generation: 0,
             render_generation: 0,
+            auto_render,
             _watcher: None,
         }
     }
@@ -471,84 +527,168 @@ impl RenderService {
         })
     }
 
+    /// Access the raw response receiver for event-driven selection (`flume::Selector`).
+    #[must_use]
+    pub fn response_receiver(&self) -> &Receiver<RenderResponse> {
+        &self.response_rx
+    }
+
+    /// Update theme colours and image inversion without triggering an
+    /// unsolicited page-0 render. Invalidates cached pages and bumps generation.
+    pub fn set_look_passive(&mut self, black: i32, white: i32, invert_images: bool) {
+        self.state.black = black;
+        self.state.white = white;
+        self.state.invert_images = invert_images;
+        self.render_generation += 1;
+        self.pending_requests.clear();
+        self.latest_page_request.clear();
+        self.prefetch_in_flight.clear();
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate_all();
+    }
+
+    /// Render parameters for a specific target pixel width (desktop mode),
+    /// without mutating global viewport area.
+    fn params_at_width(&self, width: u16) -> super::request::RenderParams {
+        let mut params = self.state.render_params();
+        params.area = ratatui::layout::Rect::new(0, 0, width, 1);
+        params
+    }
+
+    /// Look up a cached page rendered at `width` pixels wide.
+    #[must_use]
+    pub fn get_cached_page_at_width(&self, page: usize, width: u16) -> Option<Arc<PageData>> {
+        let params = self.params_at_width(width);
+        let key = CacheKey::from_params(page, &params);
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+    }
+
+    /// Request a page rendered at `width` pixels wide without invalidating
+    /// pages cached or rendering at other widths.
+    pub fn request_page_at_width(&mut self, page: usize, width: u16) -> RequestId {
+        let id = self.next_id();
+        let params = self.params_at_width(width);
+        let key = CacheKey::from_params(page, &params);
+        let _ = self.request_tx.send(RenderRequest::Page {
+            id,
+            page,
+            params,
+            render_generation: self.render_generation,
+        });
+        self.pending_requests
+            .insert(id, PendingRequest::Page { page, key });
+        self.latest_page_request.insert(page, id);
+        id
+    }
+
+    /// Process a single response pulled from `response_receiver()`.
+    pub fn handle_response(&mut self, response: RenderResponse) -> Option<RenderResponse> {
+        let mut saw_reload = false;
+        let kept = self.apply_response(response, &mut saw_reload);
+        if saw_reload && self.auto_render {
+            self.schedule_prefetch();
+        }
+        kept
+    }
+
+    fn apply_response(
+        &mut self,
+        response: RenderResponse,
+        saw_reload: &mut bool,
+    ) -> Option<RenderResponse> {
+        let mut skip_response = false;
+        match &response {
+            RenderResponse::Page { id, page, .. } => {
+                let pending = self.pending_requests.remove(id);
+                self.prefetch_in_flight.remove(page);
+                let request_key = match pending.as_ref() {
+                    Some(PendingRequest::Page {
+                        page: pending_page,
+                        key,
+                    })
+                    | Some(PendingRequest::Prefetch {
+                        page: pending_page,
+                        key,
+                    }) if pending_page == page => Some(key),
+                    _ => None,
+                };
+                let matches = if self.auto_render {
+                    let current_key = CacheKey::from_params(*page, &self.state.render_params());
+                    request_key == Some(&current_key)
+                } else {
+                    request_key.is_some_and(|key| {
+                        key.black == self.state.black
+                            && key.white == self.state.white
+                            && key.invert_images == self.state.invert_images
+                    })
+                };
+                if !matches {
+                    skip_response = true;
+                    log::debug!(
+                        "Dropping stale render response page={} id={} due to params mismatch",
+                        page,
+                        id.0,
+                    );
+                }
+            }
+            RenderResponse::Cancelled(id) | RenderResponse::Error { id, .. } => {
+                if let Some(
+                    PendingRequest::Page { page, .. } | PendingRequest::Prefetch { page, .. },
+                ) = self.pending_requests.remove(id)
+                {
+                    self.prefetch_in_flight.remove(&page);
+                }
+            }
+            RenderResponse::ExtractedText { id, .. } => {
+                self.pending_requests.remove(id);
+            }
+            RenderResponse::Reloaded { generation } => {
+                if *saw_reload || *generation <= self.last_applied_reload_generation {
+                    skip_response = true;
+                } else {
+                    *saw_reload = true;
+                    self.last_applied_reload_generation = *generation;
+                    self.doc_info = Self::load_document_info(&self.state.doc_path);
+                    if let Some(ref info) = self.doc_info {
+                        self.state.page_count = info.page_count;
+                        if info.page_count > 0 {
+                            self.state.current_page =
+                                self.state.current_page.min(info.page_count - 1);
+                        }
+                    }
+                    self.cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .invalidate_all();
+                    self.prefetch_in_flight.clear();
+                    self.pending_requests.clear();
+                    self.latest_page_request.clear();
+                    log::info!("Document reloaded from disk");
+                }
+            }
+            _ => {}
+        }
+
+        if skip_response { None } else { Some(response) }
+    }
+
     /// Poll for completed render responses
     pub fn poll_responses(&mut self) -> Vec<RenderResponse> {
         let mut responses = vec![];
         let mut saw_reload = false;
 
         while let Ok(response) = self.response_rx.try_recv() {
-            let mut skip_response = false;
-            match &response {
-                RenderResponse::Page { id, page, .. } => {
-                    let pending = self.pending_requests.remove(id);
-                    self.prefetch_in_flight.remove(page);
-                    let current_key = CacheKey::from_params(*page, &self.state.render_params());
-                    let request_key = match pending.as_ref() {
-                        Some(PendingRequest::Page {
-                            page: pending_page,
-                            key,
-                        })
-                        | Some(PendingRequest::Prefetch {
-                            page: pending_page,
-                            key,
-                        }) if pending_page == page => Some(key),
-                        _ => None,
-                    };
-                    if request_key != Some(&current_key) {
-                        skip_response = true;
-                        log::debug!(
-                            "Dropping stale render response page={} id={} due to params mismatch request={:?} current={:?}",
-                            page,
-                            id.0,
-                            request_key,
-                            current_key
-                        );
-                    }
-                }
-                RenderResponse::Cancelled(id) | RenderResponse::Error { id, .. } => {
-                    if let Some(
-                        PendingRequest::Page { page, .. } | PendingRequest::Prefetch { page, .. },
-                    ) = self.pending_requests.remove(id)
-                    {
-                        self.prefetch_in_flight.remove(&page);
-                    }
-                }
-                RenderResponse::ExtractedText { id, .. } => {
-                    self.pending_requests.remove(id);
-                }
-                RenderResponse::Reloaded { generation } => {
-                    if saw_reload || *generation <= self.last_applied_reload_generation {
-                        skip_response = true;
-                    } else {
-                        saw_reload = true;
-                        self.last_applied_reload_generation = *generation;
-                        self.doc_info = Self::load_document_info(&self.state.doc_path);
-                        if let Some(ref info) = self.doc_info {
-                            self.state.page_count = info.page_count;
-                            if info.page_count > 0 {
-                                self.state.current_page =
-                                    self.state.current_page.min(info.page_count - 1);
-                            }
-                        }
-                        self.cache
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .invalidate_all();
-                        self.prefetch_in_flight.clear();
-                        self.pending_requests.clear();
-                        self.latest_page_request.clear();
-                        log::info!("Document reloaded from disk");
-                    }
-                }
-                _ => {}
-            }
-
-            if !skip_response {
-                responses.push(response);
+            if let Some(kept) = self.apply_response(response, &mut saw_reload) {
+                responses.push(kept);
             }
         }
 
-        if saw_reload {
+        if saw_reload && self.auto_render {
             self.schedule_prefetch();
         }
 
@@ -721,6 +861,7 @@ mod tests {
                 reload_generation: Arc::new(AtomicU64::new(0)),
                 last_applied_reload_generation: 0,
                 render_generation: 0,
+                auto_render: true,
                 _watcher: None,
             },
             response_tx,

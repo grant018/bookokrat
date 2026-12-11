@@ -13,6 +13,16 @@ use bookokrat::comments::{
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::Mutex;
+
+/// Held across every read-modify-write of a book's comments YAML file so
+/// concurrent edits, adds, and deletes cannot clobber each other.
+static COMMENTS: Mutex<()> = Mutex::new(());
+
+pub fn with_lock<T>(work: impl FnOnce() -> T) -> T {
+    let _held = COMMENTS.lock().unwrap_or_else(|e| e.into_inner());
+    work()
+}
 
 /// One stretch of an annotation: a block of a chapter file, found by its
 /// place among the file's blocks and then down through any wrapping blocks,
@@ -60,7 +70,7 @@ pub fn list(store: &BookComments) -> Vec<Annotation> {
                         node: slice.block.node_index,
                         path: slice.block.child_path.clone(),
                         start: word_range.map_or(0, |(start, _)| start),
-                        end: word_range.map(|(_, end)| end),
+                        end: word_range.and_then(|(_, end)| (end != usize::MAX).then_some(end)),
                     }),
                     _ => {
                         drawable = false;
@@ -130,10 +140,13 @@ pub fn add(
         return Err("There is no text to mark there".to_string());
     }
     for (href, target, quote) in targets {
-        let comment = match color {
+        let mut comment = match color {
             Some(color) => Comment::new_highlight(href, target, color, Utc::now(), quote),
             None => Comment::with_quoted_text(href, target, text.clone(), Utc::now(), quote),
         };
+        if color.is_some() && !text.is_empty() {
+            comment.content = text.clone();
+        }
         store
             .add_comment(comment)
             .map_err(|e| format!("Failed to save the notes: {e:#}"))?;
@@ -218,10 +231,13 @@ pub fn add_paged(
     if store.has_overlapping_annotation(name, &target) {
         return Err("That passage already has a highlight or a note".to_string());
     }
-    let comment = match color {
+    let mut comment = match color {
         Some(color) => Comment::new_highlight(name.to_string(), target, color, Utc::now(), quote),
-        None => Comment::with_quoted_text(name.to_string(), target, text, Utc::now(), quote),
+        None => Comment::with_quoted_text(name.to_string(), target, text.clone(), Utc::now(), quote),
     };
+    if color.is_some() && !text.is_empty() {
+        comment.content = text;
+    }
     store
         .add_comment(comment)
         .map_err(|e| format!("Failed to save the notes: {e:#}"))

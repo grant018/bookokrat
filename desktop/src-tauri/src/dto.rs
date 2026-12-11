@@ -424,3 +424,27 @@ pub fn percent_decode(input: &str) -> String {
     }
     String::from_utf8_lossy(&out).into_owned()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_decode_handles_utf8_and_invalid_escapes() {
+        assert_eq!(percent_decode("hello%20world"), "hello world");
+        assert_eq!(percent_decode("caf%C3%A9.epub"), "café.epub");
+        assert_eq!(percent_decode("100%25%ZZ"), "100%%ZZ");
+    }
+
+    #[test]
+    fn normalize_resolves_parent_and_cur_segments() {
+        assert_eq!(
+            normalize(Path::new("OEBPS/Text/../Images/./cover.png")),
+            PathBuf::from("OEBPS/Images/cover.png")
+        );
+        assert_eq!(
+            normalize(Path::new("./chapter1.xhtml")),
+            PathBuf::from("chapter1.xhtml")
+        );
+    }
+}

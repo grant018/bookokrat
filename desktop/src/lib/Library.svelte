@@ -1,12 +1,13 @@
 <script lang="ts" module>
-  import { SvelteSet } from 'svelte/reactivity';
+  import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import type { BookDetails } from './api';
 
   // What each book says about itself, kept for as long as the app runs so
-  // the shelf only reads a book once.
-  const known = new Map<string, BookDetails>();
+  // the shelf only asks once; fine-grained reactivity avoids re-cloning the map.
+  const known = new SvelteMap<string, BookDetails>();
   // Covers already on screen once, so they do not fade in a second time.
   const shown = new SvelteSet<string>();
+  const DETAILS_BATCH = 12;
 </script>
 
 <script lang="ts">
@@ -15,25 +16,35 @@
 
   let {
     books,
-    directory,
+    folders,
     order,
+    progress = new Map(),
     currentBook,
     onopen,
     onselect,
+    onadd,
+    onchoose,
   }: {
     books: BookSummary[];
-    directory: string;
-    /** How the books are ordered, in words, to show beside the folder. */
+    /** The folders on the shelf, shown in its heading. */
+    folders: string[];
+    /** How the books are ordered, in words, to show beside the folders. */
     order: string;
+    /** Reading progress (0..1) by book path, from reading history. */
+    progress?: Map<string, number>;
     currentBook: string | null;
     onopen: (book: BookSummary) => void;
     /** Reports the book under the cursor, for the status line. */
     onselect: (book: BookSummary | null, details: BookDetails | null) => void;
+    /** Asks for the menu of ways to add books, opened at the given point. */
+    onadd: (at: { x: number; y: number }) => void;
+    /** Asks the system's file chooser for folders, or for books. */
+    onchoose: (folders: boolean) => void;
   } = $props();
 
-  let details = $state(new Map(known));
   let cursor = $state(0);
   let gridEl: HTMLElement;
+  let addEl: HTMLButtonElement;
 
   $effect(() => {
     const current = books.findIndex((b) => b.path === currentBook);
@@ -47,24 +58,34 @@
 
   $effect(() => {
     const book = books[cursor] ?? null;
-    onselect(book, book ? (details.get(book.path) ?? null) : null);
+    onselect(book, book ? (known.get(book.path) ?? null) : null);
   });
 
-  // Titles and authors come from inside each book, read one at a time in
-  // the background; until one arrives the cover shows the file's name.
+  // Titles and authors come from inside each book, fetched in small batches
+  // backed by a disk cache; until one arrives the cover shows the file's name.
   $effect(() => {
     let cancelled = false;
+    const missing = books
+      .filter((book) => book.format !== 'html' && !known.has(book.path))
+      .map((book) => book.path);
+    if (missing.length === 0) return;
     void (async () => {
-      for (const book of books) {
+      for (let i = 0; i < missing.length; i += DETAILS_BATCH) {
         if (cancelled) return;
-        if (known.has(book.path) || book.format === 'html') continue;
+        const batch = missing.slice(i, i + DETAILS_BATCH);
         try {
-          known.set(book.path, await api.bookDetails(book.path));
+          const found = await api.bookDetailsBatch(batch);
+          if (cancelled) return;
+          for (const path of batch) {
+            known.set(path, found[path] ?? { title: null, author: null, cover: false });
+          }
         } catch (e) {
-          console.warn(`No details for ${book.path}: ${e}`);
-          known.set(book.path, { title: null, author: null, cover: false });
+          console.warn(`No details for batch: ${e}`);
+          if (cancelled) return;
+          for (const path of batch) {
+            if (!known.has(path)) known.set(path, { title: null, author: null, cover: false });
+          }
         }
-        if (!cancelled) details = new Map(known);
       }
     })();
     return () => {
@@ -124,6 +145,22 @@
     moveTo(index);
   }
 
+  /** The book under the cursor. */
+  export function current(): BookSummary | null {
+    return books[cursor] ?? null;
+  }
+
+  /** A book's title as its cover shows it. */
+  export function nameOf(book: BookSummary): string {
+    return known.get(book.path)?.title ?? book.title;
+  }
+
+  /** Where the menu of ways to add books opens: under the Add button. */
+  export function addMenuPoint(): { x: number; y: number } {
+    const box = addEl.getBoundingClientRect();
+    return { x: box.left, y: box.bottom + 6 };
+  }
+
   /** Moves the cursor to a book whose title or author has the words:
       the first from where the cursor is (`step` 0), or the next or the
       one before, round the ends. Returns whether there is one. */
@@ -132,7 +169,7 @@
     if (!needle || books.length === 0) return false;
     const matches = (index: number) => {
       const book = books[index]!;
-      const about = details.get(book.path);
+      const about = known.get(book.path);
       return [about?.title, about?.author, book.title].some((text) => text?.toLowerCase().includes(needle));
     };
     const direction = step === 0 ? 1 : step;
@@ -148,16 +185,26 @@
 </script>
 
 <section class="library" aria-label="Library">
-  <header>
+  <header data-tauri-drag-region>
     <h1>Library</h1>
-    <span class="path">{directory} · {order}</span>
+    <span class="path">{[...folders, order].join(' · ')}</span>
+    <button
+      class="add"
+      bind:this={addEl}
+      aria-haspopup="menu"
+      onclick={() => onadd(addMenuPoint())}
+    >
+      <svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M6 1.5v9M1.5 6h9"></path></svg>
+      Add
+    </button>
   </header>
 
   <div class="shelf">
     <div class="grid" bind:this={gridEl}>
       {#each books as book, index (book.path)}
         {@const cover = coverFor(book.path)}
-        {@const about = details.get(book.path)}
+        {@const about = known.get(book.path)}
+        {@const done = progress.get(book.path) ?? 0}
         <button
           class="book"
           class:cursor={index === cursor}
@@ -191,13 +238,25 @@
             {#if book.path === currentBook}
               <span class="marker" aria-hidden="true"><span class="ribbon"></span></span>
             {/if}
+            {#if done > 0.01}
+              <span class="progress" aria-hidden="true">
+                <span class="bar" style:width="{Math.min(100, Math.round(done * 100))}%"></span>
+              </span>
+            {/if}
             </span>
           </span>
         </button>
       {/each}
     </div>
     {#if books.length === 0}
-      <p class="empty">No books in this folder.</p>
+      <div class="empty">
+        <p class="lead">{folders.length === 0 ? 'Your library is empty' : 'No books here yet'}</p>
+        <p>Add a folder and every book in it comes onto the shelf, along with any you put there later. Or drop folders and books on this window.</p>
+        <div class="choices">
+          <button onclick={() => onchoose(true)}>Add a folder…</button>
+          <button onclick={() => onchoose(false)}>Add books…</button>
+        </div>
+      </div>
     {/if}
   </div>
 </section>
@@ -215,7 +274,6 @@
     flex: none;
     display: flex;
     align-items: baseline;
-    justify-content: space-between;
     gap: 24px;
     padding: 44px 64px 0;
   }
@@ -233,12 +291,43 @@
 
   .path {
     min-width: 0;
+    margin-left: auto;
     font-family: var(--font-mono);
     font-size: 11.5px;
     color: var(--muted);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .add {
+    flex: none;
+    align-self: center;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 12px 0 10px;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    color: var(--quiet);
+    font-size: 12.5px;
+    transition:
+      color 120ms ease,
+      border-color 120ms ease,
+      background 120ms ease;
+  }
+
+  .add:hover {
+    color: var(--heading);
+    border-color: var(--ring);
+    background: var(--soft);
+  }
+
+  .add:focus-visible,
+  .choices button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 
   .shelf {
@@ -280,8 +369,8 @@
   }
 
   .volume {
-    --depth: 68px;
-    --tilt: -12deg;
+    --depth: 28px;
+    --tilt: -11deg;
     --lift: 0px;
     position: relative;
     display: block;
@@ -294,12 +383,12 @@
   }
 
   .book:hover .volume {
-    --tilt: -6deg;
+    --tilt: -5deg;
   }
 
   .book.cursor .volume {
     --tilt: 0deg;
-    --lift: 64px;
+    --lift: 36px;
   }
 
   @media (prefers-reduced-motion: reduce) {
@@ -327,7 +416,7 @@
     width: var(--depth);
     transform-origin: right center;
     transform: translateZ(calc(var(--depth) / -2)) rotateY(90deg);
-    background: repeating-linear-gradient(90deg, #efe8d6 0 1px, #cfc7b3 1px 2px);
+    background: repeating-linear-gradient(90deg, var(--edge-light) 0 1px, var(--edge-dark) 1px 2px);
   }
 
   .cover {
@@ -412,6 +501,20 @@
     filter: drop-shadow(0 1px 2px rgb(0 0 0 / 0.45));
   }
 
+  .progress {
+    position: absolute;
+    inset: auto 0 0;
+    height: 3px;
+    background: rgb(0 0 0 / 0.35);
+    pointer-events: none;
+  }
+
+  .progress .bar {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+  }
+
   .head {
     display: block;
     min-height: 0;
@@ -453,8 +556,50 @@
 
   .empty {
     position: absolute;
-    inset: 44px 64px auto;
-    margin: 0;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 0 64px 72px;
+    text-align: center;
     color: var(--muted);
+  }
+
+  .empty p {
+    margin: 0;
+    max-width: 44ch;
+    line-height: 1.55;
+  }
+
+  .empty .lead {
+    font-family: var(--font-reading);
+    font-size-adjust: var(--letter-height, none);
+    font-size: 24px;
+    line-height: 1.25;
+    color: var(--heading);
+  }
+
+  .choices {
+    display: flex;
+    gap: 10px;
+    margin-top: 14px;
+  }
+
+  .choices button {
+    height: 34px;
+    padding: 0 16px;
+    border: 1px solid var(--line);
+    border-radius: 17px;
+    color: var(--text);
+    transition:
+      border-color 120ms ease,
+      background 120ms ease;
+  }
+
+  .choices button:hover {
+    border-color: var(--ring);
+    background: var(--soft);
   }
 </style>

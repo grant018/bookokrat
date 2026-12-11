@@ -1,4 +1,16 @@
-import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+import { convertFileSrc, invoke as ask, type InvokeArgs } from '@tauri-apps/api/core';
+
+/** Set by a replay script, to be told of every question put to the
+    backend and of its answer. */
+export const asked: { listener: ((command: string, answer: Promise<unknown>) => void) | null } = {
+  listener: null,
+};
+
+function invoke<T>(command: string, args?: InvokeArgs): Promise<T> {
+  const answer = ask<T>(command, args);
+  asked.listener?.(command, answer);
+  return answer;
+}
 
 export type Inline =
   | {
@@ -111,7 +123,15 @@ export type PdfLine = {
   xs: number[];
 };
 
-export type PdfLink = { x0: number; y0: number; x1: number; y1: number; page?: number; url?: string };
+export type PdfLink = {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  page?: number;
+  y?: number;
+  url?: string;
+};
 
 export type PdfLayer = { page: number; lines: PdfLine[]; links: PdfLink[] };
 
@@ -155,10 +175,22 @@ export type Chapter = { index: number; title: string; parts: number[]; blocks: N
 
 export type BookSummary = { path: string; title: string; format: string };
 
+/** What is on the shelf: the folders it was given, and every book from them
+    and given on its own, by name. */
+export type LibraryContents = { folders: string[]; books: BookSummary[] };
+
+/** The shelf after an addition, with what the addition brought: the folders
+    new to it, how many books appeared, and paths that were neither. */
+export type LibraryAddition = {
+  library: LibraryContents;
+  folders: string[];
+  books: number;
+  skipped: string[];
+};
+
 export type BookDetails = { title: string | null; author: string | null; cover: boolean };
 
 export type LaunchInfo = {
-  library_dir: string;
   open_path: string | null;
   perf: boolean;
   script: unknown[] | null;
@@ -175,6 +207,7 @@ export type ReaderPrefs = {
   nav_width: number;
   library_sort: 'name' | 'recent' | 'type';
   pdf_spread: boolean;
+  pdf_spread_offset: boolean;
   pdf_zoom: number;
   pdf_paged: boolean;
   zen_border: boolean;
@@ -231,7 +264,12 @@ export type Binding = { keys: string[]; action: unknown };
 
 export type LookupDisplay = 'popup' | 'fire_and_forget';
 
-export type LookupTarget = { name: string; display: LookupDisplay };
+export type LookupTarget = {
+  name: string;
+  display: LookupDisplay;
+  /** A target that runs outside the reader and opens a window there. */
+  opens_window: boolean;
+};
 
 export type LookupTargets = { targets: LookupTarget[]; fallback: LookupDisplay | null };
 
@@ -242,8 +280,16 @@ export type LookupOutcome =
 
 export const api = {
   launchInfo: () => invoke<LaunchInfo>('launch_info'),
-  listBooks: () => invoke<BookSummary[]>('list_books'),
+  library: () => invoke<LibraryContents>('library'),
+  addToLibrary: (paths: string[]) => invoke<LibraryAddition>('add_to_library', { paths }),
+  /** Asks in the system's file chooser; null if it was closed. */
+  chooseForLibrary: (folders: boolean) =>
+    invoke<LibraryAddition | null>('choose_for_library', { folders }),
+  /** Takes a book off the shelf; the file stays where it is. */
+  removeFromLibrary: (path: string) => invoke<LibraryContents>('remove_from_library', { path }),
+  removeLibraryFolder: (path: string) => invoke<LibraryContents>('remove_library_folder', { path }),
   bookDetails: (path: string) => invoke<BookDetails>('book_details', { path }),
+  bookDetailsBatch: (paths: string[]) => invoke<Record<string, BookDetails>>('book_details_batch', { paths }),
   /** `paper` and `ink` are the theme's page and text colours, for a PDF. */
   openBook: (path: string, paper: number, ink: number) =>
     invoke<BookMeta>('open_book', { path, paper, ink }).then((meta) => {
@@ -339,9 +385,18 @@ export const api = {
     that the web view's cache never mixes up two books' pictures. */
 let opening = '';
 
+const SAFE_DATA_IMAGE = /^data:image\/(png|jpeg|jpg|gif|webp|avif|svg\+xml);/i;
+const SAFE_EXTERNAL_URL = /^(https?:|mailto:)/i;
+
+/** Returns `url` only if it uses a safe external scheme; internal links get `#`. */
+export function safeHref(url: string | undefined, kind?: string): string {
+  if (kind === 'external' && url && SAFE_EXTERNAL_URL.test(url)) return url;
+  return '#';
+}
+
 /** URL for a resource inside the open book, served by the backend. */
 export function bookResource(path: string): string {
-  if (path.startsWith('data:')) return path;
+  if (path.startsWith('data:')) return SAFE_DATA_IMAGE.test(path) ? path : '';
   return convertFileSrc(`${opening}/${path}`, 'bookimg');
 }
 

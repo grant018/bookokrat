@@ -1383,7 +1383,33 @@ impl BookComments {
 
         let yaml = serde_yaml::to_string(&all).context("Failed to serialize comments")?;
 
-        fs::write(&self.file_path, yaml).context("Failed to write comments file")?;
+        // Write atomically via a unique sibling temp file + sync_all + rename
+        // so a crash mid-write never truncates the user's highlights/notes.
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(
+            ".{}.{}.{}.part",
+            self.file_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("comments"),
+            std::process::id(),
+            seq
+        );
+        let tmp_path = self.file_path.with_file_name(tmp_name);
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = fs::File::create(&tmp_path)?;
+            f.write_all(yaml.as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e).context("Failed to write temporary comments file");
+        }
+        fs::rename(&tmp_path, &self.file_path).context("Failed to replace comments file")?;
 
         Ok(())
     }

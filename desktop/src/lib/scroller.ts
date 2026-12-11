@@ -22,12 +22,18 @@ export class SmoothScroller {
   private frame = 0;
   private last = 0;
   private period = 1 / 60;
-  private held: 1 | -1 | 0 = 0;
+  private held = 0 as 1 | -1 | 0;
   private heldAt = 0;
   private lineHeight = 0;
+  private onWheel = () => this.stop();
 
   constructor(private el: HTMLElement) {
-    el.addEventListener('wheel', () => this.stop(), { passive: true });
+    el.addEventListener('wheel', this.onWheel, { passive: true });
+  }
+
+  destroy() {
+    this.stop();
+    this.el.removeEventListener('wheel', this.onWheel);
   }
 
   private clamp(y: number): number {
@@ -45,6 +51,14 @@ export class SmoothScroller {
 
   to(y: number) {
     this.target = this.clamp(y);
+    if (
+      !this.held &&
+      typeof matchMedia === 'function' &&
+      matchMedia('(prefers-reduced-motion: reduce)').matches
+    ) {
+      this.jump(this.target);
+      return;
+    }
     if (this.frame) return;
     this.position = this.el.scrollTop;
     this.velocity = 0;

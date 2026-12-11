@@ -1,5 +1,5 @@
 <script lang="ts" module>
-  import type { Annotation, Chapter, Node } from './api';
+  import { safeHref, type Annotation, type Chapter, type Node } from './api';
 
   /** What the pointer rests on: where a link leads, or a highlight or note. */
   export type PreviewContent =
@@ -102,17 +102,27 @@
   let card: HTMLElement;
   let place = $state<{ left: number; top: number } | null>(null);
 
-  // Below what it is about, or above it when there is no room below.
-  $effect(() => {
-    void content;
+  function positionCard() {
+    if (!card) return;
     const { width, height } = card.getBoundingClientRect();
     const below = around.bottom + GAP;
-    const top =
+    const rawTop =
       below + height <= innerHeight - EDGE || around.top - GAP - height < EDGE
         ? below
         : around.top - GAP - height;
+    const top = Math.max(EDGE, Math.min(rawTop, innerHeight - height - EDGE));
     const left = Math.max(EDGE, Math.min(around.left, innerWidth - width - EDGE));
     place = { left, top };
+  }
+
+  // Below what it is about, or above it when there is no room below.
+  $effect(() => {
+    void content;
+    void around;
+    positionCard();
+    const observer = new ResizeObserver(() => positionCard());
+    observer.observe(card);
+    return () => observer.disconnect();
   });
 
   const DATE = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
@@ -153,12 +163,12 @@
     {/if}
   {:else if content.kind === 'web'}
     <div class="head">Opens in your browser</div>
-    <a class="url" href={content.url} data-kind="external">{content.url}</a>
+    <a class="url" href={safeHref(content.url, 'external')} data-kind="external">{content.url}</a>
   {:else}
     {@const { color, text, updated } = content.annotation}
     <div class="head">
       <span class="dot" style:background={color ? `var(--mark-${color})` : 'var(--note)'}></span>
-      {text ? 'Note' : 'Highlight'}{#if dated(updated)}<span class="when">· {dated(updated)}</span>{/if}
+      {color && text ? 'Highlight · Note' : text ? 'Note' : 'Highlight'}{#if dated(updated)}<span class="when">· {dated(updated)}</span>{/if}
     </div>
     {#if text}<div class="note">{text}</div>{/if}
   {/if}
@@ -179,6 +189,13 @@
     background: var(--raised);
     color: var(--text);
     box-shadow: 0 12px 32px var(--shadow);
+    animation: pop-in 110ms ease-out;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .card {
+      animation: none;
+    }
   }
 
   .card.goes {
